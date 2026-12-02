@@ -91,27 +91,6 @@ export interface WhatsAppBotConfig {
   devModeEnabled: boolean;
 }
 
-declare global {
-  interface Window {
-    puter?: {
-      ai?: {
-        txt2img: (
-          prompt: string,
-          options?: Record<string, unknown> | boolean
-        ) => Promise<HTMLImageElement>;
-        txt2vid?: (
-          prompt: string,
-          options?: Record<string, unknown> | boolean
-        ) => Promise<HTMLVideoElement>;
-        txt2speech?: (
-          text: string,
-          options?: Record<string, unknown>
-        ) => Promise<HTMLAudioElement>;
-      };
-    };
-  }
-}
-
 export interface ExerciseQuestion {
   id: string;
   prompt: string;
@@ -235,9 +214,8 @@ export interface ServiceStatus {
   wolofVoiceReliable: boolean;
   wolofTextSupported: boolean;
   media?: {
-    puterEnabled: boolean;
     json2videoConfigured: boolean;
-    imageUnlimitedReady: boolean;
+    imageReady: boolean;
   };
 }
 

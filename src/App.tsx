@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { logout } from "@netlify/identity";
 import {
   BarChart3,
   BookOpen,
@@ -21,7 +22,7 @@ import {
   Sun,
   X,
 } from "lucide-react";
-import { apiFetch, setAuthToken } from "./lib/api";
+import { apiFetch } from "./lib/api";
 import type { SpaceId, UserProfile } from "./types";
 import { AuthScreen } from "./components/AuthScreen";
 import { ExercisesSpace, TutorSpace } from "./components/TutorAndExercises";
@@ -98,11 +99,10 @@ export default function App() {
 
   async function handleLogout() {
     try {
-      await apiFetch("/api/auth/logout", { method: "POST" });
+      await logout();
     } catch {
       // ignore
     }
-    setAuthToken(null);
     setUser(null);
   }
 

@@ -21,235 +21,35 @@ async function blobOrExternalUrlToDataUrl(src: string): Promise<string> {
   }
 }
 
-async function imageSrcToDataParts(
-  src: string
-): Promise<{ dataUrl: string; mimeType: string; base64: string } | null> {
-  const dataUrl = await blobOrExternalUrlToDataUrl(src);
-  const match = dataUrl.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,(.+)$/s);
-  if (!match) return null;
-  return {
-    dataUrl,
-    mimeType: match[1].toLowerCase() === "image/jpg" ? "image/jpeg" : match[1].toLowerCase(),
-    base64: match[2].replace(/\s+/g, ""),
-  };
-}
-
-function waitForPuterAi(timeoutMs = 3500): Promise<NonNullable<Window["puter"]>["ai"] | null> {
-  if (window.puter?.ai) return Promise.resolve(window.puter.ai);
-  return new Promise((resolve) => {
-    const started = Date.now();
-    const timer = window.setInterval(() => {
-      if (window.puter?.ai) {
-        window.clearInterval(timer);
-        resolve(window.puter.ai);
-      } else if (Date.now() - started >= timeoutMs) {
-        window.clearInterval(timer);
-        resolve(null);
-      }
-    }, 150);
+export async function generateStudioImage(params: { promptImage: string; sourceImageUrl?: string }) {
+  const source = params.sourceImageUrl ? await blobOrExternalUrlToDataUrl(params.sourceImageUrl) : undefined;
+  if (source && !source.startsWith("data:image/")) {
+    throw new Error("Impossible de lire l’image de référence.");
+  }
+  const { item } = await apiFetch<{ item: MediaCreation }>("/api/media/image", {
+    method: "POST",
+    body: JSON.stringify({ prompt: params.promptImage, sourceImageDataUrl: source }),
   });
+  return item;
 }
 
-export async function generateImageWithPuter(params: {
-  promptImage: string;
-  sourceImageUrl?: string;
-}): Promise<string> {
-  const ai = await waitForPuterAi();
-  if (!ai?.txt2img) {
-    throw new Error(
-      "Le moteur de création d'images est momentanément indisponible. Réessayez dans un instant."
-    );
-  }
-
-  const prompt = params.promptImage.trim();
-
-  if (params.sourceImageUrl) {
-    const parts = await imageSrcToDataParts(params.sourceImageUrl);
-    if (parts) {
-      const attempts: Array<Record<string, unknown>> = [
-        {
-          input_image: parts.base64,
-          input_image_mime_type: parts.mimeType,
-        },
-        {
-          input_image: parts.dataUrl,
-        },
-      ];
-      for (const opts of attempts) {
-        try {
-          const imgEl = await ai.txt2img(prompt, opts);
-          if (imgEl?.src) {
-            return await blobOrExternalUrlToDataUrl(imgEl.src);
-          }
-        } catch {
-          // Essayer le format suivant
-        }
-      }
-    }
-  }
-
-  try {
-    const imgEl = await ai.txt2img(prompt);
-    if (imgEl?.src) {
-      return await blobOrExternalUrlToDataUrl(imgEl.src);
-    }
-  } catch {
-    // erreur remontée ci-dessous
-  }
-
-  throw new Error(
-    "Impossible de finaliser la création de l'image pour le moment. Réessayez dans un instant."
-  );
-}
-
-async function fallbackServerVideoRender(params: {
-  topic: string;
-  resolution?: "sd" | "full-hd";
-  sourceImageUrl?: string;
-}): Promise<string | null> {
-  try {
-    const startRes = await apiFetch<{ item: MediaCreation }>("/api/media/video", {
-      method: "POST",
-      body: JSON.stringify({
-        topic: params.topic,
-        resolution: params.resolution ?? "sd",
-        sourceImageUrl: params.sourceImageUrl,
-      }),
-    });
-    const mediaId = startRes.item?.id;
-    if (!mediaId) return null;
-    if (startRes.item.status === "done" && startRes.item.result_url) {
-      return startRes.item.result_url;
-    }
-
-    for (let i = 0; i < 20; i++) {
-      await new Promise((r) => setTimeout(r, 3500));
-      const poll = await apiFetch<{ item: MediaCreation }>(
-        `/api/media/video/${mediaId}/status`
-      );
-      if (poll.item.status === "done" && poll.item.result_url) {
-        return poll.item.result_url;
-      }
-      if (poll.item.status === "error") {
-        return null;
-      }
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
-function buildLongVideoScenePrompts(basePrompt: string): string[] {
-  return [
-    `Scene 1 (Opening establishing shot, smooth cinematic camera): ${basePrompt}`,
-    `Scene 2 (Dynamic middle progression, rich visual detail, continuous lighting): ${basePrompt}`,
-    `Scene 3 (Closing final reveal and conclusion, warm atmospheric finish): ${basePrompt}`,
-  ];
-}
-
-export async function generateVideoClipsWithPuter(params: {
+export async function generateVideoClips(params: {
   promptVideo: string;
   duree?: "courte" | "longue";
   topicOriginal?: string;
-  resolution?: "sd" | "full-hd";
-  sourceImageUrl?: string;
 }): Promise<string[]> {
-  const ai = await waitForPuterAi();
-  const isLong = params.duree === "longue";
-
-  if (ai?.txt2vid) {
-    const scenePrompts = isLong
-      ? buildLongVideoScenePrompts(params.promptVideo)
-      : [params.promptVideo];
-
-    const clips: string[] = [];
-    for (const scenePrompt of scenePrompts) {
-      try {
-        const videoElement = await ai.txt2vid(scenePrompt);
-        const rawSrc = videoElement?.src;
-        if (rawSrc) {
-          clips.push(await blobOrExternalUrlToDataUrl(rawSrc));
-        }
-      } catch {
-        // Si une scène échoue sur un clip long, continuer si d'autres scènes ont réussi
-      }
-    }
-    if (clips.length > 0) {
-      return clips;
-    }
-  }
-
-  const serverUrl = await fallbackServerVideoRender({
-    topic: params.topicOriginal || params.promptVideo,
-    resolution: params.resolution,
-    sourceImageUrl: params.sourceImageUrl,
+  const { item } = await apiFetch<{ item: MediaCreation }>("/api/media/video", {
+    method: "POST",
+    body: JSON.stringify({ topic: params.topicOriginal || params.promptVideo, duration: params.duree }),
   });
-  if (serverUrl) return [serverUrl];
-
-  throw new Error(
-    "Le moteur vidéo est momentanément sollicité. Réessayez dans quelques instants."
-  );
-}
-
-export async function generateVideoWithCascade(params: {
-  promptVideo: string;
-  duree?: "courte" | "longue";
-  topicOriginal?: string;
-  resolution?: "sd" | "full-hd";
-  sourceImageUrl?: string;
-}): Promise<string> {
-  const clips = await generateVideoClipsWithPuter(params);
-  return clips[0];
-}
-
-function getSpeechConfigsForStyle(
-  langue: "fr" | "wo",
-  styleVoix: VoiceStyle = "narrateur"
-): Array<Record<string, unknown>> {
-  const elevenVoiceId =
-    styleVoix === "homme" || styleVoix === "grave"
-      ? "TxGEqnHWrfWFTfGW9XjX"
-      : styleVoix === "femme" || styleVoix === "douce"
-      ? "EXAVITQu4vr4xnSDxMaL"
-      : "21m00Tcm4TlvDq8ikWAM";
-
-  const standardVoiceName =
-    styleVoix === "homme" || styleVoix === "grave"
-      ? "onyx"
-      : styleVoix === "femme" || styleVoix === "douce"
-      ? "nova"
-      : "alloy";
-
-  if (langue === "wo") {
-    return [
-      {
-        provider: "elevenlabs",
-        model: "eleven_multilingual_v2",
-        voice: elevenVoiceId,
-      },
-      {
-        language: "fr-FR",
-        voice: standardVoiceName,
-      },
-      {},
-    ];
+  let current = item;
+  for (let attempt = 0; attempt < 30; attempt++) {
+    if (current.status === "done" && current.result_url) return [current.result_url];
+    if (current.status === "error") throw new Error(current.error_message || "Le rendu de la vidéo a échoué.");
+    await new Promise((resolve) => setTimeout(resolve, 3_500));
+    current = (await apiFetch<{ item: MediaCreation }>(`/api/media/video/${item.id}/status`)).item;
   }
-
-  return [
-    {
-      language: "fr-FR",
-      voice: standardVoiceName,
-    },
-    {
-      provider: "elevenlabs",
-      model: "eleven_multilingual_v2",
-      voice: elevenVoiceId,
-    },
-    {
-      language: "fr-FR",
-    },
-  ];
+  throw new Error("Le rendu se poursuit. Retrouvez la vidéo dans l’historique du studio.");
 }
 
 export async function generateVoiceoverWithCascade(
@@ -260,22 +60,6 @@ export async function generateVoiceoverWithCascade(
   const cleanText = texteVoixOff?.trim();
   if (!cleanText) return null;
 
-  const ai = await waitForPuterAi(2500);
-  if (ai?.txt2speech) {
-    const configs = getSpeechConfigsForStyle(langueVoix, styleVoix);
-    for (const cfg of configs) {
-      try {
-        const audioEl = await ai.txt2speech(cleanText, cfg);
-        if (audioEl?.src) {
-          return await blobOrExternalUrlToDataUrl(audioEl.src);
-        }
-      } catch {
-        // Essayer la configuration suivante
-      }
-    }
-  }
-
-  // Fallback serveur discret si disponible
   try {
     const serverVoiceName =
       styleVoix === "homme" || styleVoix === "grave"
@@ -290,7 +74,7 @@ export async function generateVoiceoverWithCascade(
       mimeType?: string;
     }>("/api/voice/tts", {
       method: "POST",
-      body: JSON.stringify({ text: cleanText, voiceName: serverVoiceName }),
+      body: JSON.stringify({ text: cleanText, voiceName: serverVoiceName, style: langueVoix === "wo" ? "Wolof du Sénégal" : "Français" }),
     });
     if (ttsRes.ok && ttsRes.audioBase64) {
       return `data:${ttsRes.mimeType || "audio/wav"};base64,${ttsRes.audioBase64}`;
@@ -302,7 +86,7 @@ export async function generateVoiceoverWithCascade(
   return null;
 }
 
-export async function generateSpeechMessageWithPuter(params: {
+export async function generateSpeechMessage(params: {
   texte: string;
   langue?: "fr" | "wo";
   styleVoix?: VoiceStyle;

@@ -1,12 +1,8 @@
 import { GoogleGenAI, ThinkingLevel } from "@google/genai";
-import { callZaiPedagogy } from "./aiRouter.ts";
-
-/**
- * Moteur multimédia unifié activé.
- */
-export const PUTER_ENABLED = true;
+import { callTutor } from "./aiRouter.ts";
 
 const JSON2VIDEO_ENDPOINT = "https://api.json2video.com/v2/movies";
+export const IMAGE_ASSET_PATH = /^\/api\/media\/assets\/[a-f0-9-]{36}\.(?:png|jpeg|webp)$/;
 
 function cleanEnvSecret(raw: string | undefined): string {
   if (!raw) return "";
@@ -29,9 +25,8 @@ export function getMediaProvidersStatus() {
   const json2videoConfigured = Boolean(j2vKey && !j2vKey.startsWith("MY_"));
 
   return {
-    puterEnabled: PUTER_ENABLED,
     json2videoConfigured,
-    imageUnlimitedReady: true,
+    imageReady: true,
   };
 }
 
@@ -111,6 +106,25 @@ export function isAllowedMediaUrl(rawUrl: string | undefined): boolean {
     return trimmed.length <= 22_500_000;
   }
   return isSafePublicHttpsUrl(trimmed);
+}
+
+export async function generateImage(prompt: string, image?: { mimeType: string; base64: string } | null) {
+  const ai = new GoogleGenAI({
+    apiKey: process.env.NETLIFY_AI_GATEWAY_KEY,
+    httpOptions: { baseUrl: process.env.NETLIFY_AI_GATEWAY_URL?.replace(/\/$/, "") },
+  });
+  const parts = [
+    { text: prompt },
+    ...(image ? [{ inlineData: { mimeType: image.mimeType, data: image.base64 } }] : []),
+  ];
+  const response = await ai.models.generateContent({
+    model: "gemini-3.1-flash-image",
+    contents: { parts },
+    config: { responseModalities: ["IMAGE"], abortSignal: AbortSignal.timeout(50_000) },
+  });
+  return response.candidates?.[0]?.content?.parts?.find((part) =>
+    part.inlineData?.data && /^image\/(png|jpeg|webp)$/.test(part.inlineData.mimeType ?? "")
+  )?.inlineData;
 }
 
 export function parseSafeVideoClips(clips: unknown): string[] | null {
@@ -213,7 +227,7 @@ export async function buildEducationalVideoStoryboard(params: {
     ? Math.max(2, Math.min(12, params.sceneCount))
     : inferSceneCountFromTopic(params.topic);
 
-  const aiResp = await callZaiPedagogy({
+  const aiResp = await callTutor({
     messages: [
       {
         role: "system",

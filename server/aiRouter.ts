@@ -1,5 +1,7 @@
 import {
-  FunctionDeclaration,
+  type Content,
+  type FunctionDeclaration,
+  type Part,
   GoogleGenAI,
   ThinkingLevel,
   Type,
@@ -11,73 +13,29 @@ import {
   parseSafeImageDataUrl,
 } from "./mediaRouter.ts";
 
-const ZAI_ENDPOINT = "https://api.z.ai/api/paas/v4/chat/completions";
-const ZAI_FREE_TEXT_MODELS = ["glm-4.5-flash", "glm-4.7-flash"];
-const ZAI_FREE_VISION_MODELS = ["glm-4.6v-flash", "glm-4v-flash"];
-
-interface KeySlot {
-  index: number;
-  key: string;
-  cooldownUntil: number;
-}
-
-const zaiCooldowns = new Map<number, number>();
 const geminiCooldowns = new Map<number, number>();
 
-function collectEnvKeys(singleName: string, multiName: string, numberedPrefix: string): string[] {
-  const keys: string[] = [];
-  const multi = process.env[multiName];
-  if (multi) {
-    for (const part of multi.split(/[\s,;]+/)) {
-      const trimmed = part.trim();
-      if (trimmed && !trimmed.startsWith("MY_")) keys.push(trimmed);
-    }
-  }
-  const single = process.env[singleName]?.trim();
-  if (single && !single.startsWith("MY_")) {
-    keys.push(single);
-  }
-  for (let i = 1; i <= 5; i++) {
-    const k = process.env[`${numberedPrefix}_${i}`]?.trim();
-    if (k && !k.startsWith("MY_")) keys.push(k);
-  }
-  return Array.from(new Set(keys));
+function getGeminiSlots() {
+  return [{ index: 1, cooldownUntil: geminiCooldowns.get(1) ?? 0 }];
 }
 
-function getZaiSlots(): KeySlot[] {
-  const keys = collectEnvKeys("ZAI_API_KEY", "ZAI_API_KEYS", "ZAI_API_KEY");
-  return keys.map((key, idx) => ({
-    index: idx + 1,
-    key,
-    cooldownUntil: zaiCooldowns.get(idx + 1) ?? 0,
-  }));
-}
-
-function getGeminiSlots(): KeySlot[] {
-  const keys = collectEnvKeys("GEMINI_API_KEY", "GEMINI_API_KEYS", "GEMINI_API_KEY");
-  return keys.map((key, idx) => ({
-    index: idx + 1,
-    key,
-    cooldownUntil: geminiCooldowns.get(idx + 1) ?? 0,
-  }));
-}
-
-function logUsage(
+async function logUsage(
   serviceType: "pedagogy" | "vision" | "voice_tts" | "voice_stt",
   slotIndex: number,
   status: "ok" | "rate_limited" | "error" | "unavailable",
   latencyMs = 0
 ) {
   try {
-    db.prepare(
-      "INSERT INTO api_usage_logs (service_type, slot_index, status, latency_ms) VALUES (?, ?, ?, ?)"
-    ).run(serviceType, slotIndex, status, latencyMs);
+    await db.run(
+      "INSERT INTO api_usage_logs (service_type, slot_index, status, latency_ms) VALUES (?, ?, ?, ?)",
+      serviceType, slotIndex, status, latencyMs,
+    );
   } catch {
-    // Non-blocking telemetry log
+    return;
   }
 }
 
-export interface ZaiMessage {
+export interface TutorMessage {
   role: "system" | "user" | "assistant";
   content:
     | string
@@ -251,228 +209,85 @@ MISE EN FORME DES ÉQUATIONS ET EXERCICES (TRÈS IMPORTANT) : Présente toujours
     .join("\n");
 }
 
-export async function callZaiPedagogy(params: {
-  messages: ZaiMessage[];
+type PedagogyRequest = {
+  messages: TutorMessage[];
   hasImage?: boolean;
   jsonMode?: boolean;
   maxTokens?: number;
-}): Promise<PedagogyResult> {
-  const slots = getZaiSlots();
-  const serviceType = params.hasImage ? "vision" : "pedagogy";
+};
 
-  if (slots.length === 0) {
-    logUsage(serviceType, 0, "unavailable", 0);
-    return {
-      ok: false,
-      unavailableReason:
-        "Le service d'intelligence pédagogique n'est pas encore configuré sur le serveur. Veuillez contacter l'administrateur pour activer l'accès gratuit.",
-    };
-  }
-
-  const now = Date.now();
-  const readySlots = slots.filter((s) => s.cooldownUntil <= now);
-  const candidateSlots = readySlots.length > 0 ? readySlots : slots;
-  const models = params.hasImage ? ZAI_FREE_VISION_MODELS : ZAI_FREE_TEXT_MODELS;
-
-  let sawRateLimit = false;
-
-  for (const slot of candidateSlots) {
-    for (const model of models) {
-      const start = Date.now();
-      try {
-        const bodyPayload: Record<string, unknown> = {
-          model,
-          messages: params.messages,
-          temperature: 0.55,
-          stream: false,
-          thinking: { type: "disabled" },
-        };
-        if (params.maxTokens) {
-          bodyPayload.max_tokens = params.maxTokens;
-        }
-        if (params.jsonMode) {
-          bodyPayload.response_format = { type: "json_object" };
-        }
-
-        const resp = await fetch(ZAI_ENDPOINT, {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${slot.key}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify(bodyPayload),
-        });
-
-        const latency = Date.now() - start;
-
-        if (resp.status === 429 || resp.status === 402) {
-          sawRateLimit = true;
-          zaiCooldowns.set(slot.index, Date.now() + 90 * 1000);
-          logUsage(serviceType, slot.index, "rate_limited", latency);
-          break;
-        }
-
-        if (!resp.ok) {
-          logUsage(serviceType, slot.index, "error", latency);
-          continue;
-        }
-
-        const data = (await resp.json()) as {
-          choices?: Array<{ message?: { content?: string } }>;
-        };
-        const rawContent = data.choices?.[0]?.message?.content?.trim();
-        if (!rawContent) {
-          logUsage(serviceType, slot.index, "error", latency);
-          continue;
-        }
-
-        const finalContent = params.jsonMode ? rawContent : cleanPedagogicalText(rawContent);
-        logUsage(serviceType, slot.index, "ok", latency);
-        return { ok: true, text: finalContent };
-      } catch {
-        logUsage(serviceType, slot.index, "error", Date.now() - start);
+function formatTutorRequest(params: PedagogyRequest) {
+  const contents: Content[] = [];
+  const instructions: string[] = [];
+  for (const message of params.messages) {
+    if (message.role === "system") {
+      if (typeof message.content === "string") instructions.push(message.content);
+      continue;
+    }
+    const parts: Part[] = [];
+    if (typeof message.content === "string") parts.push({ text: message.content });
+    else for (const part of message.content) {
+      if (part.type === "text") parts.push({ text: part.text });
+      else {
+        const image = parseSafeImageDataUrl(part.image_url.url);
+        if (image) parts.push({ inlineData: { mimeType: image.mimeType, data: image.base64 } });
       }
     }
+    if (parts.length) contents.push({ role: message.role === "assistant" ? "model" : "user", parts });
   }
-
-  if (sawRateLimit) {
-    return {
-      ok: false,
-      rateLimited: true,
-      unavailableReason:
-        "Le professeur est très sollicité en ce moment (limite gratuite atteinte). Attendez quelques instants puis réessayez.",
-    };
-  }
-
   return {
-    ok: false,
-    unavailableReason:
-      "Le service pédagogique est momentanément indisponible. Vous pouvez continuer à consulter vos leçons officielles et votre cahier.",
+    model: "gemini-3.5-flash-lite",
+    contents,
+    config: {
+      systemInstruction: instructions.join("\n\n"),
+      maxOutputTokens: Math.min(params.maxTokens ?? 3_000, 5_000),
+      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      responseMimeType: params.jsonMode ? "application/json" : "text/plain",
+      abortSignal: AbortSignal.timeout(45_000),
+    },
   };
 }
 
-export async function callZaiPedagogyStream(params: {
-  messages: ZaiMessage[];
-  hasImage?: boolean;
-  maxTokens?: number;
-  onChunk: (delta: string) => void;
-}): Promise<PedagogyResult> {
-  const slots = getZaiSlots();
-  const serviceType = params.hasImage ? "vision" : "pedagogy";
-
-  if (slots.length === 0) {
-    logUsage(serviceType, 0, "unavailable", 0);
-    return {
-      ok: false,
-      unavailableReason:
-        "Le service d'intelligence pédagogique n'est pas encore configuré sur le serveur. Veuillez contacter l'administrateur pour activer l'accès gratuit.",
-    };
-  }
-
-  const now = Date.now();
-  const readySlots = slots.filter((s) => s.cooldownUntil <= now);
-  const candidateSlots = readySlots.length > 0 ? readySlots : slots;
-  const models = params.hasImage ? ZAI_FREE_VISION_MODELS : ZAI_FREE_TEXT_MODELS;
-
-  let sawRateLimit = false;
-
-  for (const slot of candidateSlots) {
-    for (const model of models) {
-      const start = Date.now();
-      try {
-        const bodyPayload: Record<string, unknown> = {
-          model,
-          messages: params.messages,
-          temperature: 0.65,
-          stream: true,
-          thinking: { type: "disabled" },
-        };
-        if (params.maxTokens) {
-          bodyPayload.max_tokens = params.maxTokens;
-        }
-        const resp = await fetch(ZAI_ENDPOINT, {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${slot.key}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify(bodyPayload),
-        });
-
-        const latency = Date.now() - start;
-
-        if (resp.status === 429 || resp.status === 402) {
-          sawRateLimit = true;
-          zaiCooldowns.set(slot.index, Date.now() + 90 * 1000);
-          logUsage(serviceType, slot.index, "rate_limited", latency);
-          break;
-        }
-
-        if (!resp.ok || !resp.body) {
-          logUsage(serviceType, slot.index, "error", latency);
-          continue;
-        }
-
-        const reader = resp.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
-        let fullRaw = "";
-
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-
-          const lines = buffer.split("\n");
-          buffer = lines.pop() ?? "";
-
-          for (const line of lines) {
-            const trimmed = line.trim();
-            if (!trimmed.startsWith("data:")) continue;
-            const payloadStr = trimmed.slice(5).trim();
-            if (payloadStr === "[DONE]") continue;
-            try {
-              const parsed = JSON.parse(payloadStr) as {
-                choices?: Array<{ delta?: { content?: string } }>;
-              };
-              const delta = parsed.choices?.[0]?.delta?.content;
-              if (delta) {
-                fullRaw += delta;
-                params.onChunk(delta.replace(/\*\*/g, ""));
-              }
-            } catch {
-              // ignore partial JSON chunk
-            }
-          }
-        }
-
-        if (!fullRaw.trim()) {
-          logUsage(serviceType, slot.index, "error", Date.now() - start);
-          continue;
-        }
-
-        logUsage(serviceType, slot.index, "ok", Date.now() - start);
-        return { ok: true, text: cleanPedagogicalText(fullRaw) };
-      } catch {
-        logUsage(serviceType, slot.index, "error", Date.now() - start);
+async function runTutor(params: PedagogyRequest, onChunk?: (delta: string) => void): Promise<PedagogyResult> {
+  const service = params.hasImage ? "vision" : "pedagogy";
+  const started = Date.now();
+  try {
+    const ai = new GoogleGenAI({});
+    const request = formatTutorRequest(params);
+    let text = "";
+    if (onChunk) {
+      for await (const chunk of await ai.models.generateContentStream(request)) {
+        if (!chunk.text) continue;
+        text += chunk.text;
+        onChunk(chunk.text.replace(/\*\*/g, ""));
       }
+    } else {
+      text = (await ai.models.generateContent(request)).text ?? "";
     }
-  }
-
-  if (sawRateLimit) {
+    text = text.trim();
+    if (!text) throw new Error("Réponse vide");
+    await logUsage(service, 1, "ok", Date.now() - started);
+    return { ok: true, text: params.jsonMode ? text : cleanPedagogicalText(text) };
+  } catch (error) {
+    const status = (error as { status?: number } | null)?.status;
+    const rateLimited = status === 429 || status === 402;
+    await logUsage(service, 1, rateLimited ? "rate_limited" : "error", Date.now() - started);
     return {
       ok: false,
-      rateLimited: true,
-      unavailableReason:
-        "Le professeur est très sollicité en ce moment (limite gratuite atteinte). Attendez quelques instants puis réessayez.",
+      rateLimited,
+      unavailableReason: rateLimited
+        ? "Le professeur est très sollicité. Réessayez dans quelques instants."
+        : "Le service pédagogique est momentanément indisponible. Vous pouvez continuer à consulter vos leçons et votre cahier.",
     };
   }
+}
 
-  return {
-    ok: false,
-    unavailableReason:
-      "Le service pédagogique est momentanément indisponible. Vous pouvez continuer à consulter vos leçons officielles et votre cahier.",
-  };
+export function callTutor(params: PedagogyRequest) {
+  return runTutor(params);
+}
+
+export function callTutorStream(params: PedagogyRequest & { onChunk: (delta: string) => void }) {
+  return runTutor(params, params.onChunk);
 }
 
 export interface VoiceTtsResult {
@@ -490,7 +305,7 @@ export async function callGeminiTts(params: {
 }): Promise<VoiceTtsResult> {
   const slots = getGeminiSlots();
   if (slots.length === 0) {
-    logUsage("voice_tts", 0, "unavailable", 0);
+    await logUsage("voice_tts", 0, "unavailable", 0);
     return {
       ok: false,
       voiceUnavailable: true,
@@ -506,14 +321,7 @@ export async function callGeminiTts(params: {
   for (const slot of candidateSlots) {
     const start = Date.now();
     try {
-      const ai = new GoogleGenAI({
-        apiKey: slot.key,
-        httpOptions: {
-          headers: {
-            "User-Agent": "aistudio-build",
-          },
-        },
-      });
+      const ai = new GoogleGenAI({});
 
       const response = await ai.models.generateContent({
         model: "gemini-3.8-flash-lite-tts",
@@ -545,14 +353,14 @@ export async function callGeminiTts(params: {
       const latency = Date.now() - start;
       const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
       if (base64Audio) {
-        logUsage("voice_tts", slot.index, "ok", latency);
+        await logUsage("voice_tts", slot.index, "ok", latency);
         return {
           ok: true,
           audioBase64: base64Audio,
           mimeType: "audio/wav",
         };
       }
-      logUsage("voice_tts", slot.index, "error", latency);
+      await logUsage("voice_tts", slot.index, "error", latency);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       const isRateLimit =
@@ -562,9 +370,9 @@ export async function callGeminiTts(params: {
         msg.toLowerCase().includes("rate");
       if (isRateLimit) {
         geminiCooldowns.set(slot.index, Date.now() + 90 * 1000);
-        logUsage("voice_tts", slot.index, "rate_limited", Date.now() - start);
+        await logUsage("voice_tts", slot.index, "rate_limited", Date.now() - start);
       } else {
-        logUsage("voice_tts", slot.index, "error", Date.now() - start);
+        await logUsage("voice_tts", slot.index, "error", Date.now() - start);
       }
     }
   }
@@ -591,7 +399,7 @@ export async function callGeminiStt(params: {
 }): Promise<VoiceSttResult> {
   const slots = getGeminiSlots();
   if (slots.length === 0) {
-    logUsage("voice_stt", 0, "unavailable", 0);
+    await logUsage("voice_stt", 0, "unavailable", 0);
     return {
       ok: false,
       voiceUnavailable: true,
@@ -611,20 +419,13 @@ export async function callGeminiStt(params: {
       ? "Transcris fidèlement cet enregistrement audio (possiblement en wolof ou français) sans inventer de mots manquants."
       : "Transcris uniquement les mots prononcés en français dans cet enregistrement audio, sans ajouter de commentaire.";
 
-  const sttModels = ["gemini-3.5-transcribe", "gemini-4-hydrogen"];
+  const sttModels = ["gemini-3.5-flash-lite"];
 
   for (const slot of candidateSlots) {
     for (const model of sttModels) {
       const start = Date.now();
       try {
-        const ai = new GoogleGenAI({
-          apiKey: slot.key,
-          httpOptions: {
-            headers: {
-              "User-Agent": "aistudio-build",
-            },
-          },
-        });
+        const ai = new GoogleGenAI({});
 
         const response = await ai.models.generateContent({
           model,
@@ -644,10 +445,10 @@ export async function callGeminiStt(params: {
         const latency = Date.now() - start;
         const text = response.text?.trim();
         if (text !== undefined && text.length > 0) {
-          logUsage("voice_stt", slot.index, "ok", latency);
+          await logUsage("voice_stt", slot.index, "ok", latency);
           return { ok: true, transcript: text };
         }
-        logUsage("voice_stt", slot.index, "error", latency);
+        await logUsage("voice_stt", slot.index, "error", latency);
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
         const isRateLimit =
@@ -657,10 +458,10 @@ export async function callGeminiStt(params: {
           msg.toLowerCase().includes("rate");
         if (isRateLimit) {
           geminiCooldowns.set(slot.index, Date.now() + 90 * 1000);
-          logUsage("voice_stt", slot.index, "rate_limited", Date.now() - start);
+          await logUsage("voice_stt", slot.index, "rate_limited", Date.now() - start);
           break; // rotate to next key slot
         } else {
-          logUsage("voice_stt", slot.index, "error", Date.now() - start);
+          await logUsage("voice_stt", slot.index, "error", Date.now() - start);
         }
       }
     }
@@ -674,24 +475,15 @@ export async function callGeminiStt(params: {
   };
 }
 
-export function getPublicServiceStatus() {
-  const zaiSlots = getZaiSlots();
-  const geminiSlots = getGeminiSlots();
-  const now = Date.now();
-
-  const zaiReadyCount = zaiSlots.filter((s) => s.cooldownUntil <= now).length;
-  const geminiReadyCount = geminiSlots.filter((s) => s.cooldownUntil <= now).length;
-
-  const todayRows = db
-    .prepare(
-      `SELECT service_type,
-              SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) as ok_count,
-              SUM(CASE WHEN status = 'rate_limited' THEN 1 ELSE 0 END) as limit_count
-       FROM api_usage_logs
-       WHERE date(created_at) = date('now')
-       GROUP BY service_type`
-    )
-    .all() as Array<{ service_type: string; ok_count: number; limit_count: number }>;
+export async function getPublicServiceStatus() {
+  const geminiReadyCount = getGeminiSlots().filter((slot) => slot.cooldownUntil <= Date.now()).length;
+  const todayRows = await db.all<{ service_type: string; ok_count: number; limit_count: number }>(
+    `SELECT service_type,
+            COUNT(*) FILTER (WHERE status = 'ok')::integer AS ok_count,
+            COUNT(*) FILTER (WHERE status = 'rate_limited')::integer AS limit_count
+     FROM api_usage_logs WHERE created_at >= date_trunc('day', now(), 'UTC')
+     GROUP BY service_type`,
+  );
 
   const stats: Record<string, { ok: number; limited: number }> = {
     pedagogy: { ok: 0, limited: 0 },
@@ -705,25 +497,25 @@ export function getPublicServiceStatus() {
 
   return {
     pedagogy: {
-      configured: zaiSlots.length > 0,
-      available: zaiReadyCount > 0,
-      channelsTotal: zaiSlots.length,
-      channelsReady: zaiReadyCount,
-      tier: "Gratuit (0 F CFA)",
+      configured: true,
+      available: true,
+      channelsTotal: 1,
+      channelsReady: 1,
+      tier: "Accès Jäng AI",
       callsToday: stats.pedagogy.ok + stats.vision.ok,
       rateLimitsToday: stats.pedagogy.limited + stats.vision.limited,
     },
     voice: {
-      configured: geminiSlots.length > 0,
+      configured: true,
       available: geminiReadyCount > 0,
-      channelsTotal: geminiSlots.length,
+      channelsTotal: 1,
       channelsReady: geminiReadyCount,
-      tier: "Gratuit (0 F CFA)",
+      tier: "Accès Jäng AI",
       callsToday: stats.voice_tts.ok + stats.voice_stt.ok,
       rateLimitsToday: stats.voice_tts.limited + stats.voice_stt.limited,
     },
     wolofVoiceReliable: false, // Honest disclosure per cahier des charges §9.H & §12
-    wolofTextSupported: zaiSlots.length > 0,
+    wolofTextSupported: true,
     media: getMediaProvidersStatus(),
   };
 }
@@ -964,10 +756,7 @@ export async function callGeminiMultimediaToolCheck(params: {
 
   for (const slot of candidateSlots) {
     try {
-      const ai = new GoogleGenAI({
-        apiKey: slot.key,
-        httpOptions: { headers: { "User-Agent": "aistudio-build" } },
-      });
+      const ai = new GoogleGenAI({});
 
       const response = await ai.models.generateContent({
         model: "gemini-4-hydrogen",
@@ -1211,10 +1000,7 @@ export async function callGeminiWebSearchStream(params: {
   for (const slot of candidateSlots) {
     const start = Date.now();
     try {
-      const ai = new GoogleGenAI({
-        apiKey: slot.key,
-        httpOptions: { headers: { "User-Agent": "aistudio-build" } },
-      });
+      const ai = new GoogleGenAI({});
 
       const streamResp = await ai.models.generateContentStream({
         model: "gemini-4-hydrogen",
@@ -1241,7 +1027,7 @@ export async function callGeminiWebSearchStream(params: {
       }
 
       if (fullRaw.trim()) {
-        logUsage("pedagogy", slot.index, "ok", Date.now() - start);
+        await logUsage("pedagogy", slot.index, "ok", Date.now() - start);
         return {
           ok: true,
           text: cleanPedagogicalText(fullRaw),
@@ -1257,10 +1043,10 @@ export async function callGeminiWebSearchStream(params: {
         msg.toLowerCase().includes("rate")
       ) {
         geminiCooldowns.set(slot.index, Date.now() + 90 * 1000);
-        logUsage("pedagogy", slot.index, "rate_limited", Date.now() - start);
+        await logUsage("pedagogy", slot.index, "rate_limited", Date.now() - start);
         continue;
       }
-      logUsage("pedagogy", slot.index, "error", Date.now() - start);
+      await logUsage("pedagogy", slot.index, "error", Date.now() - start);
     }
   }
 
