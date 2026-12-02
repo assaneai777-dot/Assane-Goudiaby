@@ -1,0 +1,6 @@
+{
+  "name": "Jäng AI",
+  "description": "Application éducative intelligente destinée aux élèves du Sénégal (CI à Terminale) — Apprendre, comprendre et réussir.",
+  "requestFramePermissions": ["microphone", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
