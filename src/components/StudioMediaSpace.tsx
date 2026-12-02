@@ -14,8 +14,8 @@ import {
 } from "lucide-react";
 import { apiFetch } from "../lib/api";
 import {
-  generateImageWithPuter,
-  generateVideoClipsWithPuter,
+  generateStudioImage,
+  generateVideoClips,
   generateVoiceoverWithCascade,
   type VoiceStyle,
 } from "../lib/mediaCascade";
@@ -198,39 +198,11 @@ export const StudioMediaSpace: React.FC<{ user: UserProfile }> = ({ user }) => {
     setError("");
     setGeneratingImage(true);
     try {
-      const prep = await apiFetch<{
-        requiresClientGeneration?: boolean;
-        promptEn?: string;
-        item?: MediaCreation;
-      }>("/api/media/image", {
-        method: "POST",
-        body: JSON.stringify({
-          prompt: imagePrompt.trim(),
-          sourceImageDataUrl: sourceImageDataUrl || undefined,
-        }),
-      });
-
-      if (prep.item) {
-        setHistory((prev) => [prep.item!, ...prev]);
-        return;
-      }
-
-      const generatedUrl = await generateImageWithPuter({
-        promptImage: prep.promptEn || imagePrompt.trim(),
+      const item = await generateStudioImage({
+        promptImage: imagePrompt.trim(),
         sourceImageUrl: sourceImageDataUrl || undefined,
       });
-
-      const saved = await apiFetch<{ item: MediaCreation }>("/api/media/image", {
-        method: "POST",
-        body: JSON.stringify({
-          prompt: imagePrompt.trim(),
-          sourceImageDataUrl: sourceImageDataUrl || undefined,
-          resultUrl: generatedUrl,
-        }),
-      });
-      if (saved.item) {
-        setHistory((prev) => [saved.item!, ...prev]);
-      }
+      setHistory((prev) => [item, ...prev]);
     } catch (err: unknown) {
       setError(
         err instanceof Error ? err.message : "Impossible de créer l'image."
@@ -251,7 +223,7 @@ export const StudioMediaSpace: React.FC<{ user: UserProfile }> = ({ user }) => {
     try {
       const cleanTopic = videoTopic.trim();
       const [clips, audioUrl] = await Promise.all([
-        generateVideoClipsWithPuter({
+        generateVideoClips({
           promptVideo: cleanTopic,
           duree: videoDuration,
           topicOriginal: cleanTopic,

@@ -1113,7 +1113,7 @@ export const SettingsSpace: React.FC<{
                 <div>
                   <div className="font-semibold text-sm">Studio Vidéo & Images</div>
                   <div className="text-slate-500">
-                    Images illimitées : {status.media.imageUnlimitedReady ? "Prêt" : "Indisponible"} · Vidéo & voix off : Prêt
+                    Images : {status.media.imageReady ? "Prêt" : "Indisponible"} · Génération vidéo : {status.media.json2videoConfigured ? "Prête" : "Non activée"}
                   </div>
                 </div>
                 <span className="font-semibold text-emerald-600">

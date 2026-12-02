@@ -1,17 +1,16 @@
 import express from "express";
-import dotenv from "dotenv";
-import path from "node:path";
-import fs from "node:fs";
+import { getStore } from "@netlify/blobs";
 import multer from "multer";
 import crypto from "node:crypto";
-import { createServer as createViteServer } from "vite";
-import { db, initDatabase } from "./server/db.ts";
+import { db } from "./server/db.ts";
 import {
-  createSessionForUser,
-  hashSecret,
+  requireIdentity,
+  requireAssetIdentity,
+  loadProfile,
+  saveProfile,
+  limitUsage,
   requireAuth,
   requireAuthOrBotSession,
-  verifySecret,
 } from "./server/auth.ts";
 import {
   seedCurriculumIfEmpty,
@@ -26,24 +25,25 @@ import {
   callGeminiTts,
   callGeminiWebSearch,
   callGeminiWebSearchStream,
-  callZaiPedagogy,
-  callZaiPedagogyStream,
+  callTutor,
+  callTutorStream,
   getPublicServiceStatus,
   shouldCheckMultimediaTool,
   shouldUseWebSearch,
-  type ZaiMessage,
+  type TutorMessage,
 } from "./server/aiRouter.ts";
 import {
   buildEducationalVideoStoryboard,
   createJson2VideoMovie,
   getJson2VideoMovieStatus,
   getMediaProvidersStatus,
+  generateImage,
+  IMAGE_ASSET_PATH,
   isAllowedMediaUrl,
   isSafePublicHttpsUrl,
   parseSafeImageDataUrl,
   parseSafeVideoClips,
   parseSafeVideoDataUrl,
-  translateVisualPromptToEnglish,
 } from "./server/mediaRouter.ts";
 import {
   generateBinaryDocument,
@@ -56,12 +56,12 @@ import {
   evaluateDictationBaseline,
 } from "./server/frenchAndPedagogy.ts";
 
-dotenv.config();
-
-initDatabase();
-seedCurriculumIfEmpty();
-
 const app = express();
+app.disable("x-powered-by");
+app.use((_req, res, next) => {
+  res.set("Cache-Control", "no-store");
+  next();
+});
 app.use(express.json({ limit: "25mb" }));
 
 const upload = multer({
@@ -69,199 +69,29 @@ const upload = multer({
   limits: { fileSize: 15 * 1024 * 1024 },
 });
 
-// ==========================================
-// 1. AUTHENTICATION & ACCOUNT RECOVERY
-// ==========================================
-
-app.post("/api/auth/register", (req, res) => {
-  const {
-    nom,
-    prenom,
-    username,
-    telephone,
-    password,
-    confirmPassword,
-    secretQuestion,
-    secretAnswer,
-    classe,
-    serie,
-  } = req.body ?? {};
-
-  if (
-    !nom ||
-    !prenom ||
-    !username ||
-    !telephone ||
-    !password ||
-    !secretQuestion ||
-    !secretAnswer ||
-    !classe
-  ) {
-    return res.status(400).json({ error: "Tous les champs obligatoires doivent être remplis." });
-  }
-  if (String(password).length < 6) {
-    return res.status(400).json({ error: "Le mot de passe doit contenir au moins 6 caractères." });
-  }
-  if (password !== confirmPassword) {
-    return res.status(400).json({ error: "Les deux mots de passe ne correspondent pas." });
-  }
-
-  const cleanUsername = String(username).trim().toLowerCase();
-  const cleanPhone = String(telephone).trim().replace(/\s+/g, "");
-
-  const existing = db
-    .prepare("SELECT id FROM users WHERE username = ? OR telephone = ?")
-    .get(cleanUsername, cleanPhone);
-  if (existing) {
-    return res.status(409).json({
-      error: "Ce nom d'utilisateur ou ce numéro de téléphone est déjà utilisé.",
-    });
-  }
-
-  const passwordHash = hashSecret(String(password));
-  const secretAnswerHash = hashSecret(String(secretAnswer).trim().toLowerCase());
-
-  const result = db
-    .prepare(
-      `INSERT INTO users (
-        nom, prenom, username, telephone, password_hash,
-        secret_question, secret_answer_hash, classe, serie
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      String(nom).trim(),
-      String(prenom).trim(),
-      cleanUsername,
-      cleanPhone,
-      passwordHash,
-      String(secretQuestion).trim(),
-      secretAnswerHash,
-      String(classe).trim(),
-      String(serie ?? "").trim()
-    );
-
-  const userId = Number(result.lastInsertRowid);
-  const token = createSessionForUser(userId);
-  const user = db
-    .prepare(
-      "SELECT id, nom, prenom, username, telephone, classe, serie, theme_pref, lang_pref FROM users WHERE id = ?"
-    )
-    .get(userId);
-
-  res.status(201).json({ token, user });
+app.get("/api/health", async (_req, res) => {
+  await db.get("SELECT 1 FROM users LIMIT 1");
+  res.json({ status: "ok" });
 });
 
-app.post("/api/auth/login", (req, res) => {
-  const { identifier, password } = req.body ?? {};
-  if (!identifier || !password) {
-    return res.status(400).json({ error: "Identifiant et mot de passe requis." });
-  }
-
-  const cleanId = String(identifier).trim().toLowerCase().replace(/\s+/g, "");
-  const userRow = db
-    .prepare(
-      "SELECT * FROM users WHERE lower(username) = ? OR replace(telephone, ' ', '') = ?"
-    )
-    .get(cleanId, cleanId) as
-    | {
-        id: number;
-        nom: string;
-        prenom: string;
-        username: string;
-        telephone: string;
-        password_hash: string;
-        classe: string;
-        serie: string;
-        theme_pref: string;
-        lang_pref: string;
-      }
-    | undefined;
-
-  if (!userRow || !verifySecret(String(password), userRow.password_hash)) {
-    return res.status(401).json({ error: "Identifiant ou mot de passe incorrect." });
-  }
-
-  const token = createSessionForUser(userRow.id);
-  res.json({
-    token,
-    user: {
-      id: userRow.id,
-      nom: userRow.nom,
-      prenom: userRow.prenom,
-      username: userRow.username,
-      telephone: userRow.telephone,
-      classe: userRow.classe,
-      serie: userRow.serie,
-      theme_pref: userRow.theme_pref,
-      lang_pref: userRow.lang_pref,
-    },
-  });
+app.get("/api/auth/me", requireIdentity, async (req, res) => {
+  res.json({ user: await loadProfile(req.identityId!) });
 });
 
-app.post("/api/auth/recovery/question", (req, res) => {
-  const { identifier } = req.body ?? {};
-  if (!identifier) {
-    return res.status(400).json({ error: "Veuillez saisir votre nom d'utilisateur ou téléphone." });
-  }
-  const cleanId = String(identifier).trim().toLowerCase().replace(/\s+/g, "");
-  const row = db
-    .prepare(
-      "SELECT secret_question FROM users WHERE lower(username) = ? OR replace(telephone, ' ', '') = ?"
-    )
-    .get(cleanId, cleanId) as { secret_question: string } | undefined;
+app.post("/api/auth/profile", requireIdentity, saveProfile);
 
-  if (!row) {
-    return res.status(404).json({ error: "Aucun compte trouvé pour cet identifiant." });
-  }
-  res.json({ secretQuestion: row.secret_question });
-});
-
-app.post("/api/auth/recovery/reset", (req, res) => {
-  const { identifier, secretAnswer, newPassword, confirmPassword } = req.body ?? {};
-  if (!identifier || !secretAnswer || !newPassword || newPassword !== confirmPassword) {
-    return res.status(400).json({ error: "Vérifiez tous les champs de récupération." });
-  }
-  if (String(newPassword).length < 6) {
-    return res.status(400).json({ error: "Le nouveau mot de passe doit contenir au moins 6 caractères." });
-  }
-
-  const cleanId = String(identifier).trim().toLowerCase().replace(/\s+/g, "");
-  const userRow = db
-    .prepare(
-      "SELECT id, secret_answer_hash FROM users WHERE lower(username) = ? OR replace(telephone, ' ', '') = ?"
-    )
-    .get(cleanId, cleanId) as { id: number; secret_answer_hash: string } | undefined;
-
-  if (!userRow || !verifySecret(String(secretAnswer).trim().toLowerCase(), userRow.secret_answer_hash)) {
-    return res.status(403).json({ error: "Réponse secrète incorrecte." });
-  }
-
-  const newHash = hashSecret(String(newPassword));
-  db.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(newHash, userRow.id);
-  db.prepare("DELETE FROM sessions WHERE user_id = ?").run(userRow.id);
-
-  res.json({ ok: true, message: "Mot de passe réinitialisé avec succès. Connectez-vous maintenant." });
-});
-
-app.get("/api/auth/me", requireAuth, (req, res) => {
-  res.json({ user: req.user });
-});
-
-app.post("/api/auth/logout", requireAuth, (req, res) => {
-  if (req.sessionTokenHash) {
-    db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(req.sessionTokenHash);
-  }
-  res.json({ ok: true });
-});
-
-app.patch("/api/profile", requireAuth, (req, res) => {
+app.patch("/api/profile", requireAuth, async (req, res) => {
   const { classe, serie, theme_pref, lang_pref, nom, prenom } = req.body ?? {};
+  if ((classe !== undefined && !SENEGAL_CLASSES.includes(classe)) ||
+      (serie !== undefined && serie !== "" && !SENEGAL_SERIES.includes(serie)) ||
+      [nom, prenom].some((value) => value !== undefined && (typeof value !== "string" || !value.trim() || value.length > 80))) {
+    return res.status(400).json({ error: "Vérifiez les champs du profil." });
+  }
   const user = req.user!;
-  db.prepare(
+  await db.run(
     `UPDATE users SET
       nom = ?, prenom = ?, classe = ?, serie = ?, theme_pref = ?, lang_pref = ?
-     WHERE id = ?`
-  ).run(
+     WHERE id = ?`,
     nom ? String(nom).trim() : user.nom,
     prenom ? String(prenom).trim() : user.prenom,
     classe ? String(classe).trim() : user.classe,
@@ -270,11 +100,8 @@ app.patch("/api/profile", requireAuth, (req, res) => {
     lang_pref === "wolof" || lang_pref === "fr" ? lang_pref : user.lang_pref,
     user.id
   );
-  const updated = db
-    .prepare(
-      "SELECT id, nom, prenom, username, telephone, classe, serie, theme_pref, lang_pref FROM users WHERE id = ?"
-    )
-    .get(user.id);
+  const updated = await db.get(
+      "SELECT id, nom, prenom, username, telephone, classe, serie, theme_pref, lang_pref FROM users WHERE id = ?", user.id);
   res.json({ user: updated });
 });
 
@@ -290,7 +117,8 @@ app.get("/api/curriculum/meta", requireAuth, (_req, res) => {
   });
 });
 
-app.get("/api/curriculum", requireAuth, (req, res) => {
+app.get("/api/curriculum", requireAuth, async (req, res) => {
+  await seedCurriculumIfEmpty();
   const { classe, matiere, search } = req.query;
   const userId = req.user!.id;
 
@@ -312,12 +140,12 @@ app.get("/api/curriculum", requireAuth, (req, res) => {
   }
   if (search && String(search).trim()) {
     const q = `%${String(search).trim()}%`;
-    sql += " AND (c.lecon LIKE ? OR c.chapitre LIKE ? OR c.objectifs LIKE ?)";
+    sql += " AND (c.lecon ILIKE ? OR c.chapitre ILIKE ? OR c.objectifs ILIKE ?)";
     params.push(q, q, q);
   }
   sql += " ORDER BY c.id ASC";
 
-  const rows = db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
+  const rows = await db.all(sql, ...params) as Array<Record<string, unknown>>;
   res.json({
     items: rows.map((r) => ({
       ...r,
@@ -326,48 +154,41 @@ app.get("/api/curriculum", requireAuth, (req, res) => {
   });
 });
 
-app.post("/api/curriculum/:id/progress", requireAuth, (req, res) => {
+app.post("/api/curriculum/:id/progress", requireAuth, async (req, res) => {
   const curriculumId = Number(req.params.id);
   const { status } = req.body ?? {};
   const validStatus = status === "termine" ? "termine" : "en_cours";
 
-  db.prepare(
+  await db.run(
     `INSERT INTO lesson_progress (user_id, curriculum_id, status, completed_at)
-     VALUES (?, ?, ?, CASE WHEN ? = 'termine' THEN datetime('now') ELSE NULL END)
+     VALUES (?, ?, ?, CASE WHEN ? = 'termine' THEN now() ELSE NULL END)
      ON CONFLICT(user_id, curriculum_id) DO UPDATE SET
        status = excluded.status,
-       completed_at = excluded.completed_at`
-  ).run(req.user!.id, curriculumId, validStatus, validStatus);
+       completed_at = excluded.completed_at`, req.user!.id, curriculumId, validStatus, validStatus);
 
   res.json({ ok: true, status: validStatus });
 });
 
-app.get("/api/services/status", requireAuth, (_req, res) => {
-  res.json(getPublicServiceStatus());
+app.get("/api/services/status", requireAuth, async (_req, res) => {
+  res.json(await getPublicServiceStatus());
 });
 
 // ==========================================
 // 3. MON PROFESSEUR IA (CHAT + WOLOF + VISION)
 // ==========================================
 
-app.get("/api/conversations", requireAuth, (req, res) => {
-  const rows = db
-    .prepare(
-      "SELECT id, title, matiere, created_at, updated_at FROM conversations WHERE user_id = ? ORDER BY updated_at DESC"
-    )
-    .all(req.user!.id);
+app.get("/api/conversations", requireAuth, async (req, res) => {
+  const rows = await db.all(
+      "SELECT id, title, matiere, created_at, updated_at FROM conversations WHERE user_id = ? ORDER BY updated_at DESC", req.user!.id);
   res.json({ conversations: rows });
 });
 
-app.get("/api/conversations/:id/messages", requireAuth, (req, res) => {
+app.get("/api/conversations/:id/messages", requireAuth, async (req, res) => {
   const convId = Number(req.params.id);
-  const conv = db
-    .prepare("SELECT id, title, matiere FROM conversations WHERE id = ? AND user_id = ?")
-    .get(convId, req.user!.id);
+  const conv = await db.get("SELECT id, title, matiere FROM conversations WHERE id = ? AND user_id = ?", convId, req.user!.id);
   if (!conv) return res.status(404).json({ error: "Conversation introuvable." });
 
-  const rows = db
-    .prepare(
+  const rows = await db.all(
       `SELECT m.id, m.role, m.content, m.wolof_text, m.attachment_name, m.attachment_type,
               m.generated_image_url, m.generated_video_url, m.generated_audio_url,
               m.media_creation_id, m.web_sources_json, m.created_at,
@@ -375,9 +196,7 @@ app.get("/api/conversations/:id/messages", requireAuth, (req, res) => {
        FROM messages m
        LEFT JOIN media_creations mc ON mc.id = m.media_creation_id AND mc.user_id = m.user_id
        WHERE m.conversation_id = ? AND m.user_id = ?
-       ORDER BY m.id ASC`
-    )
-    .all(convId, req.user!.id) as Array<Record<string, unknown>>;
+       ORDER BY m.id ASC`, convId, req.user!.id) as Array<Record<string, unknown>>;
 
   const messages = rows.map((r) => {
     let webSources: Array<{ title: string; uri: string }> = [];
@@ -429,7 +248,7 @@ app.get("/api/conversations/:id/messages", requireAuth, (req, res) => {
   res.json({ conversation: conv, messages });
 });
 
-app.post("/api/tutor/chat", requireAuthOrBotSession, async (req, res) => {
+app.post("/api/tutor/chat", requireAuthOrBotSession, limitUsage, async (req, res) => {
   const {
     conversationId,
     message,
@@ -453,22 +272,17 @@ app.post("/api/tutor/chat", requireAuthOrBotSession, async (req, res) => {
     const titleText = String(message || attachmentName || "Nouvelle séance")
       .trim()
       .slice(0, 60);
-    const created = db
-      .prepare("INSERT INTO conversations (user_id, title, matiere) VALUES (?, ?, ?)")
-      .run(user.id, titleText, String(matiere || "Général"));
-    convId = Number(created.lastInsertRowid);
+    const created = await db.insert("INSERT INTO conversations (user_id, title, matiere) VALUES (?, ?, ?) RETURNING id", user.id, titleText, String(matiere || "Général"));
+    convId = created;
   } else {
-    const owns = db
-      .prepare("SELECT id FROM conversations WHERE id = ? AND user_id = ?")
-      .get(convId, user.id);
+    const owns = await db.get("SELECT id FROM conversations WHERE id = ? AND user_id = ?", convId, user.id);
     if (!owns) return res.status(403).json({ error: "Accès refusé à cette conversation." });
   }
 
   const userDisplayMessage = String(message || "Analyse ce document s'il te plaît.").trim();
-  db.prepare(
+  await db.run(
     `INSERT INTO messages (conversation_id, user_id, role, content, attachment_name, attachment_type)
-     VALUES (?, ?, 'user', ?, ?, ?)`
-  ).run(
+     VALUES (?, ?, 'user', ?, ?, ?)`,
     convId,
     user.id,
     userDisplayMessage,
@@ -477,11 +291,8 @@ app.post("/api/tutor/chat", requireAuthOrBotSession, async (req, res) => {
   );
 
   // Build history context (last 8 messages)
-  const historyRows = db
-    .prepare(
-      "SELECT role, content FROM messages WHERE conversation_id = ? AND user_id = ? ORDER BY id DESC LIMIT 8"
-    )
-    .all(convId, user.id) as Array<{ role: "user" | "assistant"; content: string }>;
+  const historyRows = await db.all(
+      "SELECT role, content FROM messages WHERE conversation_id = ? AND user_id = ? ORDER BY id DESC LIMIT 8", convId, user.id) as Array<{ role: "user" | "assistant"; content: string }>;
   historyRows.reverse();
 
   let extra = "";
@@ -500,7 +311,7 @@ app.post("/api/tutor/chat", requireAuthOrBotSession, async (req, res) => {
     extraInstruction: extra,
   });
 
-  const apiMessages: ZaiMessage[] = [{ role: "system", content: systemPrompt }];
+  const apiMessages: TutorMessage[] = [{ role: "system", content: systemPrompt }];
   for (let i = 0; i < historyRows.length - 1; i++) {
     apiMessages.push({ role: historyRows[i].role, content: historyRows[i].content });
   }
@@ -540,13 +351,10 @@ app.post("/api/tutor/chat", requireAuthOrBotSession, async (req, res) => {
           ? toolRes.assistantIntro || "Création de la vidéo en cours..."
           : toolRes.assistantIntro || "Génération vocale en cours...";
 
-      const inserted = db
-        .prepare(
+      const inserted = await db.insert(
           `INSERT INTO messages (conversation_id, user_id, role, content, wolof_text)
-           VALUES (?, ?, 'assistant', ?, '')`
-        )
-        .run(convId, user.id, placeholder);
-      db.prepare("UPDATE conversations SET updated_at = datetime('now') WHERE id = ?").run(convId);
+           VALUES (?, ?, 'assistant', ?, '') RETURNING id`, convId, user.id, placeholder);
+      await db.run("UPDATE conversations SET updated_at = now() WHERE id = ?", convId);
 
       const serializedTool =
         toolRes.toolName === "gerer_image"
@@ -575,7 +383,7 @@ app.post("/api/tutor/chat", requireAuthOrBotSession, async (req, res) => {
 
       return res.json({
         conversationId: convId,
-        messageId: Number(inserted.lastInsertRowid),
+        messageId: inserted,
         reply: placeholder,
         language: language === "wolof" ? "wolof" : "fr",
         toolCall: serializedTool,
@@ -592,17 +400,16 @@ app.post("/api/tutor/chat", requireAuthOrBotSession, async (req, res) => {
       language: language === "wolof" ? "wolof" : "fr",
     });
     if (webRes.ok && webRes.text) {
-      db.prepare(
+      await db.run(
         `INSERT INTO messages (conversation_id, user_id, role, content, wolof_text, web_sources_json)
-         VALUES (?, ?, 'assistant', ?, ?, ?)`
-      ).run(
+         VALUES (?, ?, 'assistant', ?, ?, ?)`,
         convId,
         user.id,
         webRes.text,
         language === "wolof" ? webRes.text : "",
         JSON.stringify(webRes.sources)
       );
-      db.prepare("UPDATE conversations SET updated_at = datetime('now') WHERE id = ?").run(convId);
+      await db.run("UPDATE conversations SET updated_at = now() WHERE id = ?", convId);
       return res.json({
         conversationId: convId,
         reply: webRes.text,
@@ -612,7 +419,7 @@ app.post("/api/tutor/chat", requireAuthOrBotSession, async (req, res) => {
     }
   }
 
-  const aiResp = await callZaiPedagogy({
+  const aiResp = await callTutor({
     messages: apiMessages,
     hasImage: Boolean(imageDataUrl),
   });
@@ -625,12 +432,11 @@ app.post("/api/tutor/chat", requireAuthOrBotSession, async (req, res) => {
   }
 
   const replyText = aiResp.text!;
-  db.prepare(
+  await db.run(
     `INSERT INTO messages (conversation_id, user_id, role, content, wolof_text)
-     VALUES (?, ?, 'assistant', ?, ?)`
-  ).run(convId, user.id, replyText, language === "wolof" ? replyText : "");
+     VALUES (?, ?, 'assistant', ?, ?)`, convId, user.id, replyText, language === "wolof" ? replyText : "");
 
-  db.prepare("UPDATE conversations SET updated_at = datetime('now') WHERE id = ?").run(convId);
+  await db.run("UPDATE conversations SET updated_at = now() WHERE id = ?", convId);
 
   res.json({
     conversationId: convId,
@@ -639,32 +445,30 @@ app.post("/api/tutor/chat", requireAuthOrBotSession, async (req, res) => {
   });
 });
 
-app.patch("/api/messages/:id/image", requireAuth, (req, res) => {
+app.patch("/api/messages/:id/image", requireAuth, async (req, res) => {
   const msgId = Number(req.params.id);
   const { imageUrl, content } = req.body ?? {};
   const cleanUrl = String(imageUrl ?? "").trim();
-  const isAllowedUrl = Boolean(parseSafeImageDataUrl(cleanUrl) || isSafePublicHttpsUrl(cleanUrl));
+  const isAllowedUrl = Boolean(IMAGE_ASSET_PATH.test(cleanUrl) || parseSafeImageDataUrl(cleanUrl) || isSafePublicHttpsUrl(cleanUrl));
 
   if (!msgId || !isAllowedUrl) {
     return res.status(400).json({ error: "URL d'image invalide." });
   }
 
-  const existing = db
-    .prepare("SELECT id FROM messages WHERE id = ? AND user_id = ?")
-    .get(msgId, req.user!.id);
+  const existing = await db.get("SELECT id FROM messages WHERE id = ? AND user_id = ?", msgId, req.user!.id);
   if (!existing) {
     return res.status(404).json({ error: "Message introuvable." });
   }
 
   if (content && String(content).trim()) {
-    db.prepare("UPDATE messages SET generated_image_url = ?, content = ? WHERE id = ? AND user_id = ?").run(
+    await db.run("UPDATE messages SET generated_image_url = ?, content = ? WHERE id = ? AND user_id = ?",
       cleanUrl,
       String(content).trim(),
       msgId,
       req.user!.id
     );
   } else {
-    db.prepare("UPDATE messages SET generated_image_url = ? WHERE id = ? AND user_id = ?").run(
+    await db.run("UPDATE messages SET generated_image_url = ? WHERE id = ? AND user_id = ?",
       cleanUrl,
       msgId,
       req.user!.id
@@ -674,7 +478,7 @@ app.patch("/api/messages/:id/image", requireAuth, (req, res) => {
   res.json({ ok: true });
 });
 
-app.patch("/api/messages/:id/video", requireAuth, (req, res) => {
+app.patch("/api/messages/:id/video", requireAuth, async (req, res) => {
   const msgId = Number(req.params.id);
   const { videoUrl, videoClips, audioUrl, content } = req.body ?? {};
   const cleanVideoUrl = String(videoUrl ?? "").trim();
@@ -692,9 +496,7 @@ app.patch("/api/messages/:id/video", requireAuth, (req, res) => {
     return res.status(400).json({ error: "URL audio invalide." });
   }
 
-  const existing = db
-    .prepare("SELECT id FROM messages WHERE id = ? AND user_id = ?")
-    .get(msgId, req.user!.id);
+  const existing = await db.get("SELECT id FROM messages WHERE id = ? AND user_id = ?", msgId, req.user!.id);
   if (!existing) {
     return res.status(404).json({ error: "Message introuvable." });
   }
@@ -711,14 +513,13 @@ app.patch("/api/messages/:id/video", requireAuth, (req, res) => {
       ? String(content).trim()
       : "🎬 Voici votre vidéo générée :";
 
-  db.prepare(
-    "UPDATE messages SET generated_video_url = ?, generated_audio_url = ?, content = ? WHERE id = ? AND user_id = ?"
-  ).run(storedVideoValue, cleanAudioUrl, finalContent, msgId, req.user!.id);
+  await db.run(
+    "UPDATE messages SET generated_video_url = ?, generated_audio_url = ?, content = ? WHERE id = ? AND user_id = ?", storedVideoValue, cleanAudioUrl, finalContent, msgId, req.user!.id);
 
   res.json({ ok: true });
 });
 
-app.patch("/api/messages/:id/audio", requireAuth, (req, res) => {
+app.patch("/api/messages/:id/audio", requireAuth, async (req, res) => {
   const msgId = Number(req.params.id);
   const { audioUrl, content } = req.body ?? {};
   const cleanAudioUrl = String(audioUrl ?? "").trim();
@@ -727,9 +528,7 @@ app.patch("/api/messages/:id/audio", requireAuth, (req, res) => {
     return res.status(400).json({ error: "URL audio invalide." });
   }
 
-  const existing = db
-    .prepare("SELECT id FROM messages WHERE id = ? AND user_id = ?")
-    .get(msgId, req.user!.id);
+  const existing = await db.get("SELECT id FROM messages WHERE id = ? AND user_id = ?", msgId, req.user!.id);
   if (!existing) {
     return res.status(404).json({ error: "Message introuvable." });
   }
@@ -739,29 +538,26 @@ app.patch("/api/messages/:id/audio", requireAuth, (req, res) => {
       ? String(content).trim()
       : "🔊 Voici votre message vocal :";
 
-  db.prepare(
-    "UPDATE messages SET generated_audio_url = ?, content = ? WHERE id = ? AND user_id = ?"
-  ).run(cleanAudioUrl, finalContent, msgId, req.user!.id);
+  await db.run(
+    "UPDATE messages SET generated_audio_url = ?, content = ? WHERE id = ? AND user_id = ?", cleanAudioUrl, finalContent, msgId, req.user!.id);
 
   res.json({ ok: true });
 });
 
-app.delete("/api/messages/:id", requireAuth, (req, res) => {
+app.delete("/api/messages/:id", requireAuth, async (req, res) => {
   const msgId = Number(req.params.id);
   if (!msgId) {
     return res.status(400).json({ error: "Identifiant de message invalide." });
   }
-  const existing = db
-    .prepare("SELECT id FROM messages WHERE id = ? AND user_id = ?")
-    .get(msgId, req.user!.id);
+  const existing = await db.get("SELECT id FROM messages WHERE id = ? AND user_id = ?", msgId, req.user!.id);
   if (!existing) {
     return res.status(404).json({ error: "Message introuvable." });
   }
-  db.prepare("DELETE FROM messages WHERE id = ? AND user_id = ?").run(msgId, req.user!.id);
+  await db.run("DELETE FROM messages WHERE id = ? AND user_id = ?", msgId, req.user!.id);
   res.json({ ok: true });
 });
 
-app.post("/api/tutor/chat/stream", requireAuth, async (req, res) => {
+app.post("/api/tutor/chat/stream", requireAuth, limitUsage, async (req, res) => {
   const {
     conversationId,
     message,
@@ -786,22 +582,17 @@ app.post("/api/tutor/chat/stream", requireAuth, async (req, res) => {
     const titleText = String(message || attachmentName || "Nouvelle séance")
       .trim()
       .slice(0, 60);
-    const created = db
-      .prepare("INSERT INTO conversations (user_id, title, matiere) VALUES (?, ?, ?)")
-      .run(user.id, titleText, String(matiere || "Général"));
-    convId = Number(created.lastInsertRowid);
+    const created = await db.insert("INSERT INTO conversations (user_id, title, matiere) VALUES (?, ?, ?) RETURNING id", user.id, titleText, String(matiere || "Général"));
+    convId = created;
   } else {
-    const owns = db
-      .prepare("SELECT id FROM conversations WHERE id = ? AND user_id = ?")
-      .get(convId, user.id);
+    const owns = await db.get("SELECT id FROM conversations WHERE id = ? AND user_id = ?", convId, user.id);
     if (!owns) return res.status(403).json({ error: "Accès refusé à cette conversation." });
   }
 
   const userDisplayMessage = String(message || "Analyse ce document s'il te plaît.").trim();
-  db.prepare(
+  await db.run(
     `INSERT INTO messages (conversation_id, user_id, role, content, attachment_name, attachment_type)
-     VALUES (?, ?, 'user', ?, ?, ?)`
-  ).run(
+     VALUES (?, ?, 'user', ?, ?, ?)`,
     convId,
     user.id,
     userDisplayMessage,
@@ -809,11 +600,8 @@ app.post("/api/tutor/chat/stream", requireAuth, async (req, res) => {
     String(attachmentType || "")
   );
 
-  const historyRows = db
-    .prepare(
-      "SELECT role, content FROM messages WHERE conversation_id = ? AND user_id = ? ORDER BY id DESC LIMIT 8"
-    )
-    .all(convId, user.id) as Array<{ role: "user" | "assistant"; content: string }>;
+  const historyRows = await db.all(
+      "SELECT role, content FROM messages WHERE conversation_id = ? AND user_id = ? ORDER BY id DESC LIMIT 8", convId, user.id) as Array<{ role: "user" | "assistant"; content: string }>;
   historyRows.reverse();
 
   let extra = "";
@@ -833,7 +621,7 @@ app.post("/api/tutor/chat/stream", requireAuth, async (req, res) => {
     voiceMode: Boolean(voiceMode),
   });
 
-  const apiMessages: ZaiMessage[] = [{ role: "system", content: systemPrompt }];
+  const apiMessages: TutorMessage[] = [{ role: "system", content: systemPrompt }];
   for (let i = 0; i < historyRows.length - 1; i++) {
     apiMessages.push({ role: historyRows[i].role, content: historyRows[i].content });
   }
@@ -886,14 +674,11 @@ app.post("/api/tutor/chat/stream", requireAuth, async (req, res) => {
           ? toolRes.assistantIntro || "Création de la vidéo en cours..."
           : toolRes.assistantIntro || "Génération vocale en cours...";
 
-      const inserted = db
-        .prepare(
+      const inserted = await db.insert(
           `INSERT INTO messages (conversation_id, user_id, role, content, wolof_text)
-           VALUES (?, ?, 'assistant', ?, '')`
-        )
-        .run(convId, user.id, placeholder);
-      const messageId = Number(inserted.lastInsertRowid);
-      db.prepare("UPDATE conversations SET updated_at = datetime('now') WHERE id = ?").run(convId);
+           VALUES (?, ?, 'assistant', ?, '') RETURNING id`, convId, user.id, placeholder);
+      const messageId = inserted;
+      await db.run("UPDATE conversations SET updated_at = now() WHERE id = ?", convId);
 
       const serializedTool =
         toolRes.toolName === "gerer_image"
@@ -950,17 +735,16 @@ app.post("/api/tutor/chat/stream", requireAuth, async (req, res) => {
     });
 
     if (webRes.ok && webRes.text) {
-      db.prepare(
+      await db.run(
         `INSERT INTO messages (conversation_id, user_id, role, content, wolof_text, web_sources_json)
-         VALUES (?, ?, 'assistant', ?, ?, ?)`
-      ).run(
+         VALUES (?, ?, 'assistant', ?, ?, ?)`,
         convId,
         user.id,
         webRes.text,
         language === "wolof" ? webRes.text : "",
         JSON.stringify(webRes.sources)
       );
-      db.prepare("UPDATE conversations SET updated_at = datetime('now') WHERE id = ?").run(convId);
+      await db.run("UPDATE conversations SET updated_at = now() WHERE id = ?", convId);
       sendEvent({
         done: true,
         conversationId: convId,
@@ -972,7 +756,7 @@ app.post("/api/tutor/chat/stream", requireAuth, async (req, res) => {
     }
   }
 
-  const aiResp = await callZaiPedagogyStream({
+  const aiResp = await callTutorStream({
     messages: apiMessages,
     hasImage: Boolean(imageDataUrl),
     maxTokens: voiceMode ? 240 : undefined,
@@ -988,12 +772,11 @@ app.post("/api/tutor/chat/stream", requireAuth, async (req, res) => {
   }
 
   const replyText = aiResp.text!;
-  db.prepare(
+  await db.run(
     `INSERT INTO messages (conversation_id, user_id, role, content, wolof_text)
-     VALUES (?, ?, 'assistant', ?, ?)`
-  ).run(convId, user.id, replyText, language === "wolof" ? replyText : "");
+     VALUES (?, ?, 'assistant', ?, ?)`, convId, user.id, replyText, language === "wolof" ? replyText : "");
 
-  db.prepare("UPDATE conversations SET updated_at = datetime('now') WHERE id = ?").run(convId);
+  await db.run("UPDATE conversations SET updated_at = now() WHERE id = ?", convId);
 
   sendEvent({ done: true, conversationId: convId, reply: replyText });
   res.end();
@@ -1003,7 +786,7 @@ app.post("/api/tutor/chat/stream", requireAuth, async (req, res) => {
 // 4. DOCUMENT UPLOAD (IMAGES, PDF, DOCX)
 // ==========================================
 
-app.post("/api/documents/upload", requireAuth, upload.single("file"), async (req, res) => {
+app.post("/api/documents/upload", requireAuth, limitUsage, upload.single("file") as unknown as express.RequestHandler, async (req, res) => {
   try {
     if (!req.file) {
       return res.status(400).json({ error: "Aucun fichier reçu." });
@@ -1014,13 +797,10 @@ app.post("/api/documents/upload", requireAuth, upload.single("file"), async (req
       req.file.originalname
     );
 
-    const inserted = db
-      .prepare(
+    const inserted = await db.insert(
         `INSERT INTO uploaded_documents (
           user_id, filename, mime_type, size_bytes, extracted_text, page_count, preview_data_url
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
+        ) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id`,
         req.user!.id,
         req.file.originalname,
         req.file.mimetype,
@@ -1031,7 +811,7 @@ app.post("/api/documents/upload", requireAuth, upload.single("file"), async (req
       );
 
     res.json({
-      documentId: Number(inserted.lastInsertRowid),
+      documentId: inserted,
       filename: req.file.originalname,
       mimeType: req.file.mimetype,
       sizeBytes: req.file.size,
@@ -1046,12 +826,9 @@ app.post("/api/documents/upload", requireAuth, upload.single("file"), async (req
   }
 });
 
-app.get("/api/documents/uploads", requireAuth, (req, res) => {
-  const rows = db
-    .prepare(
-      "SELECT id, filename, mime_type, size_bytes, page_count, extracted_text, created_at FROM uploaded_documents WHERE user_id = ? ORDER BY id DESC"
-    )
-    .all(req.user!.id);
+app.get("/api/documents/uploads", requireAuth, async (req, res) => {
+  const rows = await db.all(
+      "SELECT id, filename, mime_type, size_bytes, page_count, extracted_text, created_at FROM uploaded_documents WHERE user_id = ? ORDER BY id DESC", req.user!.id);
   res.json({ uploads: rows });
 });
 
@@ -1059,10 +836,8 @@ app.get("/api/documents/uploads", requireAuth, (req, res) => {
 // 5. EXERCICES ET DEVOIRS (DEUX OPTIONS STRICTES)
 // ==========================================
 
-app.get("/api/exercises", requireAuth, (req, res) => {
-  const rows = db
-    .prepare("SELECT * FROM exercises_work WHERE user_id = ? ORDER BY updated_at DESC")
-    .all(req.user!.id) as Array<Record<string, unknown>>;
+app.get("/api/exercises", requireAuth, async (req, res) => {
+  const rows = await db.all("SELECT * FROM exercises_work WHERE user_id = ? ORDER BY updated_at DESC", req.user!.id) as Array<Record<string, unknown>>;
   res.json({
     exercises: rows.map((r) => ({
       ...r,
@@ -1073,7 +848,7 @@ app.get("/api/exercises", requireAuth, (req, res) => {
   });
 });
 
-app.post("/api/exercises/analyze", requireAuth, async (req, res) => {
+app.post("/api/exercises/analyze", requireAuth, limitUsage, async (req, res) => {
   const { title, matiere, promptText, imageDataUrl, mode, language } = req.body ?? {};
   if (!promptText && !imageDataUrl) {
     return res.status(400).json({ error: "Veuillez saisir ou importer un exercice." });
@@ -1091,14 +866,14 @@ app.post("/api/exercises/analyze", requireAuth, async (req, res) => {
         : `L'élève choisit l'option « Je souhaite comprendre ». Donne une explication pédagogique complète structurée en : 1. Compréhension de la consigne, 2. Notions nécessaires, 3. Étapes détaillées de résolution, 4. Exemples guidés, 5. Méthode à retenir. Ne donne jamais simplement une réponse brute sans expliquer.`,
   });
 
-  const userContent: ZaiMessage["content"] = imageDataUrl
+  const userContent: TutorMessage["content"] = imageDataUrl
     ? [
         { type: "text", text: String(promptText || "Analyse cet exercice photographié.") },
         { type: "image_url", image_url: { url: String(imageDataUrl) } },
       ]
     : String(promptText);
 
-  const aiResp = await callZaiPedagogy({
+  const aiResp = await callTutor({
     messages: [
       { role: "system", content: systemPrompt },
       { role: "user", content: userContent },
@@ -1137,13 +912,10 @@ app.post("/api/exercises/analyze", requireAuth, async (req, res) => {
     explanationText = aiResp.text!;
   }
 
-  const inserted = db
-    .prepare(
+  const inserted = await db.insert(
       `INSERT INTO exercises_work (
         user_id, title, matiere, classe, mode, prompt_text, questions_json, explanation_text, status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
       user.id,
       resolvedTitle,
       String(matiere || "Général"),
@@ -1155,9 +927,7 @@ app.post("/api/exercises/analyze", requireAuth, async (req, res) => {
       chosenMode === "comprendre" ? "compris" : "en_cours"
     );
 
-  const row = db
-    .prepare("SELECT * FROM exercises_work WHERE id = ?")
-    .get(Number(inserted.lastInsertRowid)) as Record<string, unknown>;
+  const row = await db.get("SELECT * FROM exercises_work WHERE id = ?", inserted) as Record<string, unknown>;
 
   res.json({
     exercise: {
@@ -1169,28 +939,23 @@ app.post("/api/exercises/analyze", requireAuth, async (req, res) => {
   });
 });
 
-app.put("/api/exercises/:id/draft", requireAuth, (req, res) => {
+app.put("/api/exercises/:id/draft", requireAuth, async (req, res) => {
   const id = Number(req.params.id);
   const { answers } = req.body ?? {};
-  const existing = db
-    .prepare("SELECT id FROM exercises_work WHERE id = ? AND user_id = ?")
-    .get(id, req.user!.id);
+  const existing = await db.get("SELECT id FROM exercises_work WHERE id = ? AND user_id = ?", id, req.user!.id);
   if (!existing) return res.status(404).json({ error: "Travail introuvable." });
 
-  db.prepare(
-    "UPDATE exercises_work SET answers_json = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?"
-  ).run(JSON.stringify(answers ?? {}), id, req.user!.id);
+  await db.run(
+    "UPDATE exercises_work SET answers_json = ?, updated_at = now() WHERE id = ? AND user_id = ?", JSON.stringify(answers ?? {}), id, req.user!.id);
   res.json({ ok: true });
 });
 
-app.post("/api/exercises/:id/submit", requireAuth, async (req, res) => {
+app.post("/api/exercises/:id/submit", requireAuth, limitUsage, async (req, res) => {
   const id = Number(req.params.id);
   const { answers } = req.body ?? {};
   const user = req.user!;
 
-  const row = db
-    .prepare("SELECT * FROM exercises_work WHERE id = ? AND user_id = ?")
-    .get(id, user.id) as Record<string, unknown> | undefined;
+  const row = await db.get("SELECT * FROM exercises_work WHERE id = ? AND user_id = ?", id, user.id) as Record<string, unknown> | undefined;
   if (!row) return res.status(404).json({ error: "Travail introuvable." });
 
   const questions = JSON.parse(String(row.questions_json || "[]")) as Array<{
@@ -1210,7 +975,7 @@ app.post("/api/exercises/:id/submit", requireAuth, async (req, res) => {
     .map((q) => `- [${q.id}] ${q.prompt}\n  Réponse élève : ${studentAnswers[q.id] || "(Aucune réponse)"}`)
     .join("\n")}`;
 
-  const aiResp = await callZaiPedagogy({
+  const aiResp = await callTutor({
     messages: [
       { role: "system", content: systemPrompt },
       { role: "user", content: payloadText },
@@ -1238,11 +1003,10 @@ app.post("/api/exercises/:id/submit", requireAuth, async (req, res) => {
     };
   }
 
-  db.prepare(
+  await db.run(
     `UPDATE exercises_work
-     SET answers_json = ?, correction_json = ?, score = ?, max_score = 20, status = 'corrige', updated_at = datetime('now')
-     WHERE id = ? AND user_id = ?`
-  ).run(JSON.stringify(studentAnswers), JSON.stringify(correction), score, id, user.id);
+     SET answers_json = ?, correction_json = ?, score = ?, max_score = 20, status = 'corrige', updated_at = now()
+     WHERE id = ? AND user_id = ?`, JSON.stringify(studentAnswers), JSON.stringify(correction), score, id, user.id);
 
   res.json({ correction, score, maxScore: 20 });
 });
@@ -1251,7 +1015,7 @@ app.post("/api/exercises/:id/submit", requireAuth, async (req, res) => {
 // 6. ESPACE FRANÇAIS, DISSERTATION, COMMENTAIRE & VERSIFICATION
 // ==========================================
 
-app.post("/api/french/versification", requireAuth, async (req, res) => {
+app.post("/api/french/versification", requireAuth, limitUsage, async (req, res) => {
   const { poemText, withAiInterpretation } = req.body ?? {};
   if (!poemText || !String(poemText).trim()) {
     return res.status(400).json({ error: "Saisissez au moins un vers à analyser." });
@@ -1261,7 +1025,7 @@ app.post("/api/french/versification", requireAuth, async (req, res) => {
 
   if (withAiInterpretation) {
     const user = req.user!;
-    const aiResp = await callZaiPedagogy({
+    const aiResp = await callTutor({
       messages: [
         {
           role: "system",
@@ -1283,7 +1047,7 @@ app.post("/api/french/versification", requireAuth, async (req, res) => {
   res.json({ technical, literaryComment });
 });
 
-app.post("/api/french/coach", requireAuth, async (req, res) => {
+app.post("/api/french/coach", requireAuth, limitUsage, async (req, res) => {
   const {
     moduleType, // 'dissertation' | 'commentaire' | 'redaction' | 'rubrique'
     mode, // 'apprendre' | 'entrainer' | 'corriger'
@@ -1308,7 +1072,7 @@ Si mode = 'entrainer', propose un sujet adapté et guide étape par étape avec 
 Si mode = 'corriger', corrige la copie avec un barème explicite sur 20 sans effacer le style personnel de l'élève (évalue compréhension du sujet, problématique, plan, arguments, exemples, procédés, expression, structure, conclusion).
 `;
 
-  const aiResp = await callZaiPedagogy({
+  const aiResp = await callTutor({
     messages: [
       {
         role: "system",
@@ -1340,16 +1104,13 @@ Si mode = 'corriger', corrige la copie avec un barème explicite sur 20 sans eff
 // 7. DICTÉE VOCALE & CORRECTION EXPLICITE
 // ==========================================
 
-app.get("/api/dictations", requireAuth, (req, res) => {
-  const rows = db
-    .prepare(
-      "SELECT id, classe, difficulty, dictation_type, language, title, word_count, correct_words, score, max_score, status, created_at, completed_at FROM dictations WHERE user_id = ? ORDER BY id DESC"
-    )
-    .all(req.user!.id);
+app.get("/api/dictations", requireAuth, async (req, res) => {
+  const rows = await db.all(
+      "SELECT id, classe, difficulty, dictation_type, language, title, word_count, correct_words, score, max_score, status, created_at, completed_at FROM dictations WHERE user_id = ? ORDER BY id DESC", req.user!.id);
   res.json({ dictations: rows });
 });
 
-app.post("/api/dictations/start", requireAuth, async (req, res) => {
+app.post("/api/dictations/start", requireAuth, limitUsage, async (req, res) => {
   const { difficulty, dictationType, language, customPrompt, customText } = req.body ?? {};
   const user = req.user!;
   const lang = language === "wolof" ? "wolof" : "fr";
@@ -1376,7 +1137,7 @@ app.post("/api/dictations/start", requireAuth, async (req, res) => {
       } Réponds STRICTEMENT en JSON valide : { "title": "...", "text": "..." } sans aucun commentaire.`,
     });
 
-    const aiResp = await callZaiPedagogy({
+    const aiResp = await callTutor({
       messages: [
         { role: "system", content: systemPrompt },
         { role: "user", content: "Génère la dictée maintenant." },
@@ -1420,13 +1181,10 @@ app.post("/api/dictations/start", requireAuth, async (req, res) => {
     .map((s) => s.trim())
     .filter(Boolean);
 
-  const inserted = db
-    .prepare(
+  const inserted = await db.insert(
       `INSERT INTO dictations (
         user_id, classe, difficulty, dictation_type, language, title, original_text, word_count, status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'en_cours')`
-    )
-    .run(
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'en_cours') RETURNING id`,
       user.id,
       user.classe,
       String(difficulty || "Standard"),
@@ -1439,7 +1197,7 @@ app.post("/api/dictations/start", requireAuth, async (req, res) => {
 
   // IMPORTANT: Do NOT send originalText to client before completion!
   res.json({
-    dictationId: Number(inserted.lastInsertRowid),
+    dictationId: inserted,
     title,
     classe: user.classe,
     difficulty: difficulty || "Standard",
@@ -1450,12 +1208,10 @@ app.post("/api/dictations/start", requireAuth, async (req, res) => {
   });
 });
 
-app.post("/api/dictations/:id/speak", requireAuth, async (req, res) => {
+app.post("/api/dictations/:id/speak", requireAuth, limitUsage, async (req, res) => {
   const id = Number(req.params.id);
   const { sentenceIndex, wordIndex, mode, preferClientVoice } = req.body ?? {};
-  const row = db
-    .prepare("SELECT original_text, language, classe FROM dictations WHERE id = ? AND user_id = ?")
-    .get(id, req.user!.id) as { original_text: string; language: string; classe: string } | undefined;
+  const row = await db.get("SELECT original_text, language, classe FROM dictations WHERE id = ? AND user_id = ?", id, req.user!.id) as { original_text: string; language: string; classe: string } | undefined;
 
   if (!row) return res.status(404).json({ error: "Dictée introuvable." });
 
@@ -1519,14 +1275,12 @@ app.post("/api/dictations/:id/speak", requireAuth, async (req, res) => {
   });
 });
 
-app.post("/api/dictations/:id/finish", requireAuth, async (req, res) => {
+app.post("/api/dictations/:id/finish", requireAuth, limitUsage, async (req, res) => {
   const id = Number(req.params.id);
   const { studentText } = req.body ?? {};
   const user = req.user!;
 
-  const row = db
-    .prepare("SELECT * FROM dictations WHERE id = ? AND user_id = ?")
-    .get(id, user.id) as Record<string, unknown> | undefined;
+  const row = await db.get("SELECT * FROM dictations WHERE id = ? AND user_id = ?", id, user.id) as Record<string, unknown> | undefined;
   if (!row) return res.status(404).json({ error: "Dictée introuvable." });
 
   const originalText = String(row.original_text);
@@ -1547,7 +1301,7 @@ app.post("/api/dictations/:id/finish", requireAuth, async (req, res) => {
       : "Vérifier en priorité les accords sujet-verbe, le pluriel des noms et les homophones.";
 
   if (errorsOnly.length > 0) {
-    const aiResp = await callZaiPedagogy({
+    const aiResp = await callTutor({
       messages: [
         {
           role: "system",
@@ -1593,12 +1347,11 @@ app.post("/api/dictations/:id/finish", requireAuth, async (req, res) => {
     }
   }
 
-  db.prepare(
+  await db.run(
     `UPDATE dictations
      SET student_text = ?, correct_words = ?, errors_json = ?, score = ?, max_score = ?,
-         bareme_text = ?, strengths = ?, weaknesses = ?, status = 'terminee', completed_at = datetime('now')
-     WHERE id = ? AND user_id = ?`
-  ).run(
+         bareme_text = ?, strengths = ?, weaknesses = ?, status = 'terminee', completed_at = now()
+     WHERE id = ? AND user_id = ?`,
     cleanStudentText,
     baseline.correctWords,
     JSON.stringify(baseline.diffs),
@@ -1624,7 +1377,7 @@ app.post("/api/dictations/:id/finish", requireAuth, async (req, res) => {
 // 8. VOICE GENERAL (TTS FOR LESSONS/CHAT & STT FOR READING)
 // ==========================================
 
-app.post("/api/voice/tts", requireAuthOrBotSession, async (req, res) => {
+app.post("/api/voice/tts", requireAuthOrBotSession, limitUsage, async (req, res) => {
   const { text, style } = req.body ?? {};
   if (!text || !String(text).trim()) {
     return res.status(400).json({ error: "Texte requis pour la lecture vocale." });
@@ -1646,7 +1399,7 @@ app.post("/api/voice/tts", requireAuthOrBotSession, async (req, res) => {
   });
 });
 
-app.post("/api/voice/stt", requireAuthOrBotSession, async (req, res) => {
+app.post("/api/voice/stt", requireAuthOrBotSession, limitUsage, async (req, res) => {
   const { audioBase64, mimeType, languageHint } = req.body ?? {};
   if (!audioBase64) {
     return res.status(400).json({ error: "Audio requis pour la reconnaissance vocale." });
@@ -1668,7 +1421,7 @@ app.post("/api/voice/stt", requireAuthOrBotSession, async (req, res) => {
   });
 });
 
-app.post("/api/reading/analyze", requireAuth, async (req, res) => {
+app.post("/api/reading/analyze", requireAuth, limitUsage, async (req, res) => {
   const { stage, stageLabel, targetText, audioBase64, mimeType, manualTranscript } = req.body ?? {};
   if (!targetText) {
     return res.status(400).json({ error: "Texte cible requis." });
@@ -1696,13 +1449,10 @@ app.post("/api/reading/analyze", requireAuth, async (req, res) => {
     ? analyzeReadingTranscript(String(targetText), recognizedText)
     : null;
 
-  const inserted = db
-    .prepare(
+  const inserted = await db.insert(
       `INSERT INTO reading_sessions (
         user_id, stage, stage_label, target_text, recognized_text, analysis_json, completed
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
+      ) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id`,
       req.user!.id,
       Number(stage || 1),
       String(stageLabel || "Lecture"),
@@ -1713,7 +1463,7 @@ app.post("/api/reading/analyze", requireAuth, async (req, res) => {
     );
 
   res.json({
-    sessionId: Number(inserted.lastInsertRowid),
+    sessionId: inserted,
     recognizedText,
     analysis,
     voiceUnavailable,
@@ -1721,10 +1471,8 @@ app.post("/api/reading/analyze", requireAuth, async (req, res) => {
   });
 });
 
-app.get("/api/reading/history", requireAuth, (req, res) => {
-  const rows = db
-    .prepare("SELECT * FROM reading_sessions WHERE user_id = ? ORDER BY id DESC LIMIT 20")
-    .all(req.user!.id) as Array<Record<string, unknown>>;
+app.get("/api/reading/history", requireAuth, async (req, res) => {
+  const rows = await db.all("SELECT * FROM reading_sessions WHERE user_id = ? ORDER BY id DESC LIMIT 20", req.user!.id) as Array<Record<string, unknown>>;
   res.json({
     sessions: rows.map((r) => ({
       ...r,
@@ -1737,26 +1485,21 @@ app.get("/api/reading/history", requireAuth, (req, res) => {
 // 9. MON CAHIER, BIBLIOTHÈQUE, CRÉATIONS & PROGRESSION
 // ==========================================
 
-app.get("/api/notebook", requireAuth, (req, res) => {
-  const rows = db
-    .prepare("SELECT * FROM notebook_entries WHERE user_id = ? ORDER BY updated_at DESC")
-    .all(req.user!.id);
+app.get("/api/notebook", requireAuth, async (req, res) => {
+  const rows = await db.all("SELECT * FROM notebook_entries WHERE user_id = ? ORDER BY updated_at DESC", req.user!.id);
   res.json({ entries: rows });
 });
 
-app.post("/api/notebook", requireAuth, (req, res) => {
+app.post("/api/notebook", requireAuth, async (req, res) => {
   const { matiere, chapitre, title, content, examples_text, exercises_text, is_fiche } =
     req.body ?? {};
   if (!title || !content) {
     return res.status(400).json({ error: "Titre et contenu requis." });
   }
-  const inserted = db
-    .prepare(
+  const inserted = await db.insert(
       `INSERT INTO notebook_entries (
         user_id, matiere, chapitre, title, content, examples_text, exercises_text, is_fiche
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
       req.user!.id,
       String(matiere || "Général"),
       String(chapitre || "Notes de cours"),
@@ -1766,30 +1509,25 @@ app.post("/api/notebook", requireAuth, (req, res) => {
       String(exercises_text || ""),
       is_fiche ? 1 : 0
     );
-  const entry = db
-    .prepare("SELECT * FROM notebook_entries WHERE id = ?")
-    .get(Number(inserted.lastInsertRowid));
+  const entry = await db.get("SELECT * FROM notebook_entries WHERE id = ?", inserted);
   res.status(201).json({ entry });
 });
 
-app.delete("/api/notebook/:id", requireAuth, (req, res) => {
-  db.prepare("DELETE FROM notebook_entries WHERE id = ? AND user_id = ?").run(
+app.delete("/api/notebook/:id", requireAuth, async (req, res) => {
+  await db.run("DELETE FROM notebook_entries WHERE id = ? AND user_id = ?",
     Number(req.params.id),
     req.user!.id
   );
   res.json({ ok: true });
 });
 
-app.get("/api/generated", requireAuth, (req, res) => {
-  const rows = db
-    .prepare(
-      "SELECT id, title, format, content_summary, payload_json, created_at FROM generated_documents WHERE user_id = ? ORDER BY id DESC"
-    )
-    .all(req.user!.id);
+app.get("/api/generated", requireAuth, async (req, res) => {
+  const rows = await db.all(
+      "SELECT id, title, format, content_summary, payload_json, created_at FROM generated_documents WHERE user_id = ? ORDER BY id DESC", req.user!.id);
   res.json({ documents: rows });
 });
 
-app.post("/api/generated", requireAuth, async (req, res) => {
+app.post("/api/generated", requireAuth, limitUsage, async (req, res) => {
   const { title, format, matiere, topic, customSections, useAiEnrichment } = req.body ?? {};
   const user = req.user!;
   const validFormat = ["pdf", "docx", "xlsx", "pptx", "zip"].includes(format) ? format : "pdf";
@@ -1811,7 +1549,7 @@ app.post("/api/generated", requireAuth, async (req, res) => {
   };
 
   if (useAiEnrichment && topic) {
-    const aiResp = await callZaiPedagogy({
+    const aiResp = await callTutor({
       messages: [
         {
           role: "system",
@@ -1847,12 +1585,9 @@ app.post("/api/generated", requireAuth, async (req, res) => {
     }
   }
 
-  const inserted = db
-    .prepare(
+  const inserted = await db.insert(
       `INSERT INTO generated_documents (user_id, title, format, content_summary, payload_json)
-       VALUES (?, ?, ?, ?, ?)`
-    )
-    .run(
+       VALUES (?, ?, ?, ?, ?) RETURNING id`,
       user.id,
       payload.title,
       validFormat,
@@ -1860,16 +1595,12 @@ app.post("/api/generated", requireAuth, async (req, res) => {
       JSON.stringify(payload)
     );
 
-  const docRow = db
-    .prepare("SELECT id, title, format, content_summary, payload_json, created_at FROM generated_documents WHERE id = ?")
-    .get(Number(inserted.lastInsertRowid));
+  const docRow = await db.get("SELECT id, title, format, content_summary, payload_json, created_at FROM generated_documents WHERE id = ?", inserted);
   res.status(201).json({ document: docRow, payload });
 });
 
 app.get("/api/generated/:id/download", requireAuth, async (req, res) => {
-  const row = db
-    .prepare("SELECT * FROM generated_documents WHERE id = ? AND user_id = ?")
-    .get(Number(req.params.id), req.user!.id) as
+  const row = await db.get("SELECT * FROM generated_documents WHERE id = ? AND user_id = ?", Number(req.params.id), req.user!.id) as
     | { id: number; title: string; format: "pdf" | "docx" | "xlsx" | "pptx" | "zip"; payload_json: string }
     | undefined;
 
@@ -1891,23 +1622,17 @@ app.get("/api/generated/:id/download", requireAuth, async (req, res) => {
   res.send(bin.buffer);
 });
 
-app.get("/api/progress", requireAuth, (req, res) => {
+app.get("/api/progress", requireAuth, async (req, res) => {
   const userId = req.user!.id;
 
-  const lessons = db
-    .prepare(
+  const lessons = await db.all(
       `SELECT lp.status, c.matiere
        FROM lesson_progress lp
        JOIN curriculum_items c ON c.id = lp.curriculum_id
-       WHERE lp.user_id = ?`
-    )
-    .all(userId) as Array<{ status: string; matiere: string }>;
+       WHERE lp.user_id = ?`, userId) as Array<{ status: string; matiere: string }>;
 
-  const exercises = db
-    .prepare(
-      "SELECT id, title, matiere, score, max_score, status, correction_json, updated_at FROM exercises_work WHERE user_id = ? ORDER BY updated_at DESC"
-    )
-    .all(userId) as Array<{
+  const exercises = await db.all(
+      "SELECT id, title, matiere, score, max_score, status, correction_json, updated_at FROM exercises_work WHERE user_id = ? ORDER BY updated_at DESC", userId) as Array<{
     id: number;
     title: string;
     matiere: string;
@@ -1918,11 +1643,8 @@ app.get("/api/progress", requireAuth, (req, res) => {
     updated_at: string;
   }>;
 
-  const dictations = db
-    .prepare(
-      "SELECT id, title, score, max_score, correct_words, word_count, strengths, weaknesses, completed_at FROM dictations WHERE user_id = ? AND status = 'terminee' ORDER BY id DESC"
-    )
-    .all(userId) as Array<{
+  const dictations = await db.all(
+      "SELECT id, title, score, max_score, correct_words, word_count, strengths, weaknesses, completed_at FROM dictations WHERE user_id = ? AND status = 'terminee' ORDER BY id DESC", userId) as Array<{
     id: number;
     title: string;
     score: number | null;
@@ -1934,9 +1656,7 @@ app.get("/api/progress", requireAuth, (req, res) => {
     completed_at: string;
   }>;
 
-  const reading = db
-    .prepare("SELECT stage, stage_label, completed, analysis_json, created_at FROM reading_sessions WHERE user_id = ? ORDER BY id DESC")
-    .all(userId) as Array<{
+  const reading = await db.all("SELECT stage, stage_label, completed, analysis_json, created_at FROM reading_sessions WHERE user_id = ? ORDER BY id DESC", userId) as Array<{
     stage: number;
     stage_label: string;
     completed: number;
@@ -1944,12 +1664,10 @@ app.get("/api/progress", requireAuth, (req, res) => {
     created_at: string;
   }>;
 
-  const goals = db
-    .prepare("SELECT * FROM learning_goals WHERE user_id = ? ORDER BY id DESC")
-    .all(userId);
+  const goals = await db.all("SELECT * FROM learning_goals WHERE user_id = ? ORDER BY id DESC", userId);
 
   const notebookCount = (
-    db.prepare("SELECT COUNT(*) as c FROM notebook_entries WHERE user_id = ?").get(userId) as { c: number }
+    await db.get("SELECT COUNT(*)::integer as c FROM notebook_entries WHERE user_id = ?", userId) as { c: number }
   ).c;
 
   res.json({
@@ -1969,21 +1687,17 @@ app.get("/api/progress", requireAuth, (req, res) => {
   });
 });
 
-app.post("/api/goals", requireAuth, (req, res) => {
+app.post("/api/goals", requireAuth, async (req, res) => {
   const { matiere, objectif } = req.body ?? {};
   if (!objectif) return res.status(400).json({ error: "Objectif requis." });
-  const inserted = db
-    .prepare("INSERT INTO learning_goals (user_id, matiere, objectif) VALUES (?, ?, ?)")
-    .run(req.user!.id, String(matiere || "Général"), String(objectif).trim());
-  const row = db
-    .prepare("SELECT * FROM learning_goals WHERE id = ?")
-    .get(Number(inserted.lastInsertRowid));
+  const inserted = await db.insert("INSERT INTO learning_goals (user_id, matiere, objectif) VALUES (?, ?, ?) RETURNING id", req.user!.id, String(matiere || "Général"), String(objectif).trim());
+  const row = await db.get("SELECT * FROM learning_goals WHERE id = ?", inserted);
   res.status(201).json({ goal: row });
 });
 
-app.patch("/api/goals/:id", requireAuth, (req, res) => {
+app.patch("/api/goals/:id", requireAuth, async (req, res) => {
   const { completed } = req.body ?? {};
-  db.prepare("UPDATE learning_goals SET completed = ? WHERE id = ? AND user_id = ?").run(
+  await db.run("UPDATE learning_goals SET completed = ? WHERE id = ? AND user_id = ?",
     completed ? 1 : 0,
     Number(req.params.id),
     req.user!.id
@@ -1991,25 +1705,21 @@ app.patch("/api/goals/:id", requireAuth, (req, res) => {
   res.json({ ok: true });
 });
 
-app.post("/api/revisions/generate", requireAuth, async (req, res) => {
+app.post("/api/revisions/generate", requireAuth, limitUsage, async (req, res) => {
   const { matiere, chapitre, focusWeaknesses } = req.body ?? {};
   const user = req.user!;
 
   let weaknessContext = "";
   if (focusWeaknesses) {
-    const pastDicts = db
-      .prepare("SELECT weaknesses FROM dictations WHERE user_id = ? AND weaknesses != '' ORDER BY id DESC LIMIT 3")
-      .all(user.id) as Array<{ weaknesses: string }>;
-    const pastEx = db
-      .prepare("SELECT title, matiere, correction_json FROM exercises_work WHERE user_id = ? AND status = 'corrige' ORDER BY id DESC LIMIT 3")
-      .all(user.id) as Array<{ title: string; matiere: string; correction_json: string }>;
+    const pastDicts = await db.all("SELECT weaknesses FROM dictations WHERE user_id = ? AND weaknesses != '' ORDER BY id DESC LIMIT 3", user.id) as Array<{ weaknesses: string }>;
+    const pastEx = await db.all("SELECT title, matiere, correction_json FROM exercises_work WHERE user_id = ? AND status = 'corrige' ORDER BY id DESC LIMIT 3", user.id) as Array<{ title: string; matiere: string; correction_json: string }>;
     weaknessContext = [
       ...pastDicts.map((d) => `Dictée à revoir : ${d.weaknesses}`),
       ...pastEx.map((e) => `Exercice (${e.matiere}) : ${e.title}`),
     ].join("\n");
   }
 
-  const aiResp = await callZaiPedagogy({
+  const aiResp = await callTutor({
     messages: [
       {
         role: "system",
@@ -2055,12 +1765,18 @@ app.get("/api/media/config", requireAuth, (_req, res) => {
   res.json(getMediaProvidersStatus());
 });
 
-app.get("/api/media/history", requireAuth, (req, res) => {
-  const rows = db
-    .prepare(
-      "SELECT id, kind, provider, prompt, translated_prompt, source_image_used, project_id, status, result_url, audio_url, error_message, created_at FROM media_creations WHERE user_id = ? ORDER BY id DESC LIMIT 40"
-    )
-    .all(req.user!.id) as Array<Record<string, unknown>>;
+app.get("/api/media/assets/:file", requireAssetIdentity, async (req, res) => {
+  const file = String(req.params.file);
+  if (!IMAGE_ASSET_PATH.test(`/api/media/assets/${file}`)) return res.sendStatus(404);
+  const image = await getStore("private-images").get(`${req.identityId}/${file}`, { type: "arrayBuffer" });
+  if (!image) return res.sendStatus(404);
+  res.set("X-Content-Type-Options", "nosniff");
+  res.type(`image/${file.split(".")[1]}`).send(Buffer.from(image));
+});
+
+app.get("/api/media/history", requireAuth, async (req, res) => {
+  const rows = await db.all(
+      "SELECT id, kind, provider, prompt, translated_prompt, source_image_used, project_id, status, result_url, audio_url, error_message, created_at FROM media_creations WHERE user_id = ? ORDER BY id DESC LIMIT 40", req.user!.id) as Array<Record<string, unknown>>;
 
   const items = rows.map((row) => {
     const rawResult = String(row.result_url || "");
@@ -2084,11 +1800,11 @@ app.get("/api/media/history", requireAuth, (req, res) => {
   res.json({ items });
 });
 
-app.post("/api/media/image", requireAuth, async (req, res) => {
-  const { prompt, sourceImageDataUrl, resultUrl } = req.body ?? {};
+app.post("/api/media/image", requireAuth, limitUsage, async (req, res) => {
+  const { prompt, sourceImageDataUrl } = req.body ?? {};
   const cleanPrompt = String(prompt ?? "").trim();
-  if (!cleanPrompt) {
-    return res.status(400).json({ error: "Veuillez décrire l'image à créer ou modifier." });
+  if (!cleanPrompt || cleanPrompt.length > 2_000) {
+    return res.status(400).json({ error: "Décrivez l’image à créer ou modifier en 2 000 caractères maximum." });
   }
 
   const validSource = sourceImageDataUrl
@@ -2098,35 +1814,34 @@ app.post("/api/media/image", requireAuth, async (req, res) => {
     return res.status(400).json({ error: "Format d'image source invalide (PNG, JPG ou WEBP requis)." });
   }
 
-  const promptEn = await translateVisualPromptToEnglish({
-    promptFr: cleanPrompt,
-    sourceImageDataUrl: validSource ? String(sourceImageDataUrl) : undefined,
-  });
+  const image = await generateImage(cleanPrompt, validSource).catch(() => undefined);
+  if (!image?.data || !image.mimeType) {
+    return res.status(503).json({ error: "Impossible de générer cette image pour le moment." });
+  }
+  const file = `${crypto.randomUUID()}.${image.mimeType.split("/")[1]}`;
+  const key = `${req.identityId}/${file}`;
+  const store = getStore("private-images");
+  await store.set(key, new Blob([new Uint8Array(Buffer.from(image.data, "base64"))]));
+  const resultUrl = `/api/media/assets/${file}`;
 
-  const cleanResultUrl = String(resultUrl ?? "").trim();
-  if (!cleanResultUrl || !isAllowedMediaUrl(cleanResultUrl)) {
-    return res.status(200).json({
-      requiresClientGeneration: true,
-      promptEn,
-    });
+  let inserted: number;
+  try {
+    inserted = await db.insert(
+      `INSERT INTO media_creations (user_id, kind, provider, prompt, source_image_used, status, result_url)
+       VALUES (?, 'image', 'ia', ?, ?, 'done', ?) RETURNING id`,
+      req.user!.id, cleanPrompt, validSource ? 1 : 0, resultUrl,
+    );
+  } catch (error) {
+    await store.delete(key).catch(() => undefined);
+    throw error;
   }
 
-  const inserted = db
-    .prepare(
-      `INSERT INTO media_creations (
-        user_id, kind, provider, prompt, translated_prompt, source_image_used, status, result_url
-      ) VALUES (?, 'image', 'ia', ?, ?, ?, 'done', ?)`
-    )
-    .run(req.user!.id, cleanPrompt, promptEn, validSource ? 1 : 0, cleanResultUrl);
-
-  const item = db
-    .prepare("SELECT * FROM media_creations WHERE id = ?")
-    .get(Number(inserted.lastInsertRowid));
+  const item = await db.get("SELECT * FROM media_creations WHERE id = ?", inserted);
 
   res.status(201).json({ item });
 });
 
-app.post("/api/media/import", requireAuth, (req, res) => {
+app.post("/api/media/import", requireAuth, async (req, res) => {
   const { kind, title, mediaUrl } = req.body ?? {};
   const cleanKind = kind === "video" ? "video" : "image";
   const cleanUrl = String(mediaUrl ?? "").trim();
@@ -2148,23 +1863,18 @@ app.post("/api/media/import", requireAuth, (req, res) => {
     });
   }
 
-  const inserted = db
-    .prepare(
+  const inserted = await db.insert(
       `INSERT INTO media_creations (
         user_id, kind, provider, prompt, translated_prompt, source_image_used, status, result_url
-      ) VALUES (?, ?, 'import', ?, '', 0, 'done', ?)`
-    )
-    .run(req.user!.id, cleanKind, cleanTitle, cleanUrl);
+      ) VALUES (?, ?, 'import', ?, '', 0, 'done', ?) RETURNING id`, req.user!.id, cleanKind, cleanTitle, cleanUrl);
 
-  const item = db
-    .prepare("SELECT * FROM media_creations WHERE id = ?")
-    .get(Number(inserted.lastInsertRowid));
+  const item = await db.get("SELECT * FROM media_creations WHERE id = ?", inserted);
 
   res.status(201).json({ item });
 });
 
-app.post("/api/media/video", requireAuth, async (req, res) => {
-  const { topic, prompt, resolution, sourceImageUrl, resultUrl, videoClips, audioUrl } =
+app.post("/api/media/video", requireAuth, limitUsage, async (req, res) => {
+  const { topic, prompt, duration, resolution, sourceImageUrl, resultUrl, videoClips, audioUrl } =
     req.body ?? {};
   const user = req.user!;
 
@@ -2189,17 +1899,12 @@ app.post("/api/media/video", requireAuth, async (req, res) => {
         ? validClips[0]
         : cleanResultUrl;
 
-    const inserted = db
-      .prepare(
+    const inserted = await db.insert(
         `INSERT INTO media_creations (
           user_id, kind, provider, prompt, translated_prompt, status, result_url, audio_url
-        ) VALUES (?, 'video', 'ia', ?, '', 'done', ?, ?)`
-      )
-      .run(user.id, cleanPrompt, storedResult, cleanAudioUrl);
+        ) VALUES (?, 'video', 'ia', ?, '', 'done', ?, ?) RETURNING id`, user.id, cleanPrompt, storedResult, cleanAudioUrl);
 
-    const item = db
-      .prepare("SELECT * FROM media_creations WHERE id = ?")
-      .get(Number(inserted.lastInsertRowid)) as Record<string, unknown>;
+    const item = await db.get("SELECT * FROM media_creations WHERE id = ?", inserted) as Record<string, unknown>;
 
     return res.status(201).json({
       item:
@@ -2214,11 +1919,15 @@ app.post("/api/media/video", requireAuth, async (req, res) => {
   if (!cleanTopic) {
     return res.status(400).json({ error: "Veuillez décrire le sujet de la vidéo." });
   }
+  if (!getMediaProvidersStatus().json2videoConfigured) {
+    return res.status(503).json({ error: "La génération vidéo n’est pas activée. Vous pouvez toujours importer une vidéo." });
+  }
 
   const chosenRes: "sd" | "full-hd" = resolution === "full-hd" ? "full-hd" : "sd";
   const scenes = await buildEducationalVideoStoryboard({
     topic: cleanTopic,
     classe: user.classe,
+    sceneCount: duration === "longue" ? 6 : 3,
   });
 
   const j2v = await createJson2VideoMovie({
@@ -2236,26 +1945,19 @@ app.post("/api/media/video", requireAuth, async (req, res) => {
     });
   }
 
-  const inserted = db
-    .prepare(
+  const inserted = await db.insert(
       `INSERT INTO media_creations (
         user_id, kind, provider, prompt, translated_prompt, project_id, status
-      ) VALUES (?, 'video', 'ia', ?, ?, ?, 'rendering')`
-    )
-    .run(user.id, cleanTopic, JSON.stringify(scenes), j2v.projectId);
+      ) VALUES (?, 'video', 'ia', ?, ?, ?, 'rendering') RETURNING id`, user.id, cleanTopic, JSON.stringify(scenes), j2v.projectId);
 
-  const item = db
-    .prepare("SELECT * FROM media_creations WHERE id = ?")
-    .get(Number(inserted.lastInsertRowid));
+  const item = await db.get("SELECT * FROM media_creations WHERE id = ?", inserted);
 
   res.status(201).json({ item, scenes });
 });
 
 app.get("/api/media/video/:id/status", requireAuth, async (req, res) => {
   const id = Number(req.params.id);
-  const row = db
-    .prepare("SELECT * FROM media_creations WHERE id = ? AND user_id = ? AND kind = 'video'")
-    .get(id, req.user!.id) as
+  const row = await db.get("SELECT * FROM media_creations WHERE id = ? AND user_id = ? AND kind = 'video'", id, req.user!.id) as
     | { id: number; project_id: string; status: string; result_url: string; error_message: string }
     | undefined;
 
@@ -2273,21 +1975,16 @@ app.get("/api/media/video/:id/status", requireAuth, async (req, res) => {
 
   const statusRes = await getJson2VideoMovieStatus(row.project_id);
   if (statusRes.status === "done" && statusRes.videoUrl) {
-    db.prepare(
-      "UPDATE media_creations SET status = 'done', result_url = ?, error_message = '' WHERE id = ? AND user_id = ?"
-    ).run(statusRes.videoUrl, id, req.user!.id);
-    db.prepare(
-      "UPDATE messages SET generated_video_url = ?, content = ? WHERE media_creation_id = ? AND user_id = ?"
-    ).run(statusRes.videoUrl, "🎬 Voici votre vidéo générée :", id, req.user!.id);
+    await db.run(
+      "UPDATE media_creations SET status = 'done', result_url = ?, error_message = '' WHERE id = ? AND user_id = ?", statusRes.videoUrl, id, req.user!.id);
+    await db.run(
+      "UPDATE messages SET generated_video_url = ?, content = ? WHERE media_creation_id = ? AND user_id = ?", statusRes.videoUrl, "🎬 Voici votre vidéo générée :", id, req.user!.id);
   } else if (statusRes.status === "error") {
-    db.prepare(
-      "UPDATE media_creations SET status = 'error', error_message = ? WHERE id = ? AND user_id = ?"
-    ).run(statusRes.message || "Échec du rendu vidéo.", id, req.user!.id);
+    await db.run(
+      "UPDATE media_creations SET status = 'error', error_message = ? WHERE id = ? AND user_id = ?", statusRes.message || "Échec du rendu vidéo.", id, req.user!.id);
   }
 
-  const updated = db
-    .prepare("SELECT * FROM media_creations WHERE id = ? AND user_id = ?")
-    .get(id, req.user!.id);
+  const updated = await db.get("SELECT * FROM media_creations WHERE id = ? AND user_id = ?", id, req.user!.id);
 
   res.json({ item: updated });
 });
@@ -2296,10 +1993,8 @@ app.get("/api/media/video/:id/status", requireAuth, async (req, res) => {
 // 9C. WHATSAPP BOT BRIDGE CONFIGURATION
 // ==========================================
 
-function getOrCreateWhatsAppConfig(userId: number) {
-  let row = db
-    .prepare("SELECT * FROM whatsapp_bot_configs WHERE user_id = ?")
-    .get(userId) as
+async function getOrCreateWhatsAppConfig(userId: number) {
+  let row = await db.get("SELECT * FROM whatsapp_bot_configs WHERE user_id = ?", userId) as
     | {
         user_id: number;
         session_token: string;
@@ -2312,13 +2007,11 @@ function getOrCreateWhatsAppConfig(userId: number) {
 
   if (!row) {
     const token = crypto.randomBytes(16).toString("hex");
-    db.prepare(
+    await db.run(
       `INSERT INTO whatsapp_bot_configs (user_id, session_token, connected, manual_activation, voice_notes_enabled, dev_mode_enabled)
-       VALUES (?, ?, 0, 1, 1, 1)`
-    ).run(userId, token);
-    row = db
-      .prepare("SELECT * FROM whatsapp_bot_configs WHERE user_id = ?")
-      .get(userId) as NonNullable<typeof row>;
+       VALUES (?, ?, 0, 1, 1, 1)
+       ON CONFLICT (user_id) DO NOTHING`, userId, token);
+    row = await db.get("SELECT * FROM whatsapp_bot_configs WHERE user_id = ?", userId) as NonNullable<typeof row>;
   }
 
   return {
@@ -2331,29 +2024,27 @@ function getOrCreateWhatsAppConfig(userId: number) {
   };
 }
 
-app.get("/api/whatsapp/config", requireAuth, (req, res) => {
-  res.json({ config: getOrCreateWhatsAppConfig(req.user!.id) });
+app.get("/api/whatsapp/config", requireAuth, async (req, res) => {
+  res.json({ config: await getOrCreateWhatsAppConfig(req.user!.id) });
 });
 
-app.post("/api/whatsapp/qr", requireAuth, (req, res) => {
-  getOrCreateWhatsAppConfig(req.user!.id);
+app.post("/api/whatsapp/qr", requireAuth, async (req, res) => {
+  await getOrCreateWhatsAppConfig(req.user!.id);
   const newToken = crypto.randomBytes(16).toString("hex");
-  db.prepare(
+  await db.run(
     `UPDATE whatsapp_bot_configs
-     SET session_token = ?, connected = 0, updated_at = datetime('now')
-     WHERE user_id = ?`
-  ).run(newToken, req.user!.id);
-  res.json({ config: getOrCreateWhatsAppConfig(req.user!.id) });
+     SET session_token = ?, connected = 0, updated_at = now()
+     WHERE user_id = ?`, newToken, req.user!.id);
+  res.json({ config: await getOrCreateWhatsAppConfig(req.user!.id) });
 });
 
-app.put("/api/whatsapp/config", requireAuth, (req, res) => {
-  const current = getOrCreateWhatsAppConfig(req.user!.id);
+app.put("/api/whatsapp/config", requireAuth, async (req, res) => {
+  const current = await getOrCreateWhatsAppConfig(req.user!.id);
   const { connected, manualActivation, voiceNotesEnabled, devModeEnabled } = req.body ?? {};
-  db.prepare(
+  await db.run(
     `UPDATE whatsapp_bot_configs
-     SET connected = ?, manual_activation = ?, voice_notes_enabled = ?, dev_mode_enabled = ?, updated_at = datetime('now')
-     WHERE user_id = ?`
-  ).run(
+     SET connected = ?, manual_activation = ?, voice_notes_enabled = ?, dev_mode_enabled = ?, updated_at = now()
+     WHERE user_id = ?`,
     typeof connected === "boolean" ? (connected ? 1 : 0) : current.connected ? 1 : 0,
     typeof manualActivation === "boolean"
       ? manualActivation
@@ -2378,32 +2069,26 @@ app.put("/api/whatsapp/config", requireAuth, (req, res) => {
       : 0,
     req.user!.id
   );
-  res.json({ config: getOrCreateWhatsAppConfig(req.user!.id) });
+  res.json({ config: await getOrCreateWhatsAppConfig(req.user!.id) });
 });
 
-// ==========================================
-// 10. VITE DEV MIDDLEWARE / PRODUCTION STATIC
-// ==========================================
+app.use((_req, res) => {
+  res.status(404).json({ error: "Route introuvable." });
+});
 
-async function startServer() {
-  const PORT = 3000;
-  if (process.env.NODE_ENV !== "production") {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: "spa",
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(process.cwd(), "dist");
-    app.use(express.static(distDir));
-    app.get("*", (_req, res) => {
-      res.sendFile(path.join(distDir, "index.html"));
-    });
+const handleError: express.ErrorRequestHandler = (error, _req, res, next) => {
+  if (res.headersSent) return next(error);
+  if (error?.status === 413 || error instanceof multer.MulterError) {
+    res.status(413).json({ error: "Le fichier ou la requête est trop volumineux." });
+    return;
   }
+  if (error?.status === 400) {
+    res.status(400).json({ error: "Requête invalide." });
+    return;
+  }
+  console.error("Jäng AI : erreur interne de l’API");
+  res.status(500).json({ error: "Le service est momentanément indisponible." });
+};
+app.use(handleError);
 
-  app.listen(PORT, "0.0.0.0", () => {
-    console.log(`Jäng AI server running on http://0.0.0.0:${PORT}`);
-  });
-}
-
-startServer();
+export default app;

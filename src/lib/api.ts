@@ -1,12 +1,5 @@
-// In-memory session token (never stored in localStorage/sessionStorage for security)
-let memoryAuthToken: string | null = null;
-
-export function setAuthToken(token: string | null) {
-  memoryAuthToken = token;
-}
-
 export function getAuthToken(): string | null {
-  return memoryAuthToken;
+  return document.cookie.match(/(?:^|;\s*)nf_jwt=([A-Za-z0-9._-]+)/)?.[1] ?? null;
 }
 
 export async function apiFetch<T = unknown>(
@@ -14,8 +7,9 @@ export async function apiFetch<T = unknown>(
   options: RequestInit = {}
 ): Promise<T> {
   const headers = new Headers(options.headers || {});
-  if (memoryAuthToken) {
-    headers.set("Authorization", `Bearer ${memoryAuthToken}`);
+  const token = getAuthToken();
+  if (token) {
+    headers.set("Authorization", `Bearer ${token}`);
   }
   if (!(options.body instanceof FormData) && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
@@ -43,8 +37,9 @@ export async function apiFetch<T = unknown>(
 
 export async function downloadGeneratedFile(docId: number, filename: string) {
   const headers = new Headers();
-  if (memoryAuthToken) {
-    headers.set("Authorization", `Bearer ${memoryAuthToken}`);
+  const token = getAuthToken();
+  if (token) {
+    headers.set("Authorization", `Bearer ${token}`);
   }
   const resp = await fetch(`/api/generated/${docId}/download`, { headers });
   if (!resp.ok) {

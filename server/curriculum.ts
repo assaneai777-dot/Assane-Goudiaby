@@ -1,4 +1,5 @@
-import { db } from "./db.ts";
+import { curriculum_items } from "../db/schema.ts";
+import { getDatabase } from "./db.ts";
 
 export const SENEGAL_CLASSES = [
   "CI",
@@ -384,30 +385,15 @@ const CURRICULUM_SEED: SeedCurriculumItem[] = [
   },
 ];
 
+let seeded: Promise<unknown> | undefined;
+
 export function seedCurriculumIfEmpty() {
-  const countRow = db.prepare("SELECT COUNT(*) as total FROM curriculum_items").get() as { total: number };
-  if (countRow.total > 0) return;
-
-  const insert = db.prepare(`
-    INSERT INTO curriculum_items (
-      classe, serie, matiere, chapitre, lecon, objectifs,
-      contenu_officiel, exercices_json, source_officielle, type_source, date_verification
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-
-  for (const item of CURRICULUM_SEED) {
-    insert.run(
-      item.classe,
-      item.serie,
-      item.matiere,
-      item.chapitre,
-      item.lecon,
-      item.objectifs,
-      item.contenu_officiel,
-      JSON.stringify(item.exercices),
-      item.source_officielle,
-      item.type_source,
-      item.date_verification
-    );
-  }
+  seeded ??= getDatabase().insert(curriculum_items)
+    .values(CURRICULUM_SEED.map(({ exercices, ...item }) => ({ ...item, exercices_json: JSON.stringify(exercices) })))
+    .onConflictDoNothing()
+    .then(() => undefined, (error: unknown) => {
+      seeded = undefined;
+      throw error;
+    });
+  return seeded;
 }

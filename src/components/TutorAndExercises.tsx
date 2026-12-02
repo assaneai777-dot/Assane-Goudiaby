@@ -30,9 +30,9 @@ import {
 } from "lucide-react";
 import { apiFetch, getAuthToken } from "../lib/api";
 import {
-  generateImageWithPuter,
-  generateSpeechMessageWithPuter,
-  generateVideoClipsWithPuter,
+  generateStudioImage,
+  generateSpeechMessage,
+  generateVideoClips,
   generateVoiceoverWithCascade,
   type VoiceStyle,
 } from "../lib/mediaCascade";
@@ -289,10 +289,11 @@ export const TutorSpace: React.FC<{ user: UserProfile }> = ({ user }) => {
     const activeId = serverMessageId || targetMsgId;
 
     try {
-      const imageUrl = await generateImageWithPuter({
+      const image = await generateStudioImage({
         promptImage: params.promptImage,
         sourceImageUrl: params.sourceImageUrl,
       });
+      const imageUrl = image.result_url;
       setDerniereImageUrl(imageUrl);
 
       const defaultCaption =
@@ -372,7 +373,7 @@ export const TutorSpace: React.FC<{ user: UserProfile }> = ({ user }) => {
 
     try {
       const [clips, audioUrl] = await Promise.all([
-        generateVideoClipsWithPuter({
+        generateVideoClips({
           promptVideo: toolCall.prompt_video,
           duree: toolCall.duree === "longue" ? "longue" : "courte",
           topicOriginal: toolCall.topic_original,
@@ -459,7 +460,7 @@ export const TutorSpace: React.FC<{ user: UserProfile }> = ({ user }) => {
     );
 
     try {
-      const audioUrl = await generateSpeechMessageWithPuter({
+      const audioUrl = await generateSpeechMessage({
         texte: toolCall.texte,
         langue: toolCall.langue === "wo" ? "wo" : "fr",
         styleVoix: toolCall.style_voix || "narrateur",
